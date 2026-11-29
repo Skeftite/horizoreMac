@@ -1,0 +1,21 @@
+# macOS
+.DS_Store
+
+# Xcode: personal settings and build output
+xcuserdata/
+*.xcuserstate
+DerivedData/
+build/
+*.xcscmblueprint
+*.moved-aside
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Saved Horizore projects
+*.whsf
+
+# Installers and exported apps (upload them to Supabase or GitHub Releases instead)
+*.pkg
+*.app
