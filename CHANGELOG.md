@@ -3,6 +3,11 @@
 Versions are `major.minor.fix`: big update → first number, small or medium update → second number,
 bug fix → third number.
 
+## 1.7.1
+
+### Fixed
+- Release notes typed with `<br>` between commits are shown as separate commits in the update window.
+
 ## 1.7.0
 
 ### Changed

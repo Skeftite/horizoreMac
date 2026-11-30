@@ -61,9 +61,11 @@ struct Release: Decodable, Identifiable {
 
     var appVersion: AppVersion? { AppVersion(version) }
 
-    /// One entry per non-empty line of the notes, without a leading "-", "*" or "•"
+    /// One entry per non-empty line of the notes, without a leading "-", "*" or "•". An HTML line
+    /// break ("<br>", "<br/>", "<br />") typed in the dashboard counts as a new line too.
     var commits: [String] {
-        notes.split(whereSeparator: \.isNewline).compactMap { line in
+        let lines = notes.replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: [.regularExpression, .caseInsensitive])
+        return lines.split(whereSeparator: \.isNewline).compactMap { line in
             var text = line.trimmingCharacters(in: .whitespaces)
             if let first = text.first, "-*•".contains(first) {
                 text = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
