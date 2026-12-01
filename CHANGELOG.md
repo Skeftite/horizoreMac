@@ -3,6 +3,17 @@
 Versions are `major.minor.fix`: big update → first number, small or medium update → second number,
 bug fix → third number.
 
+## 1.8.0
+
+### Added
+- Settings window (⌘,) with tabs:
+  - **General**: where .whsf projects are saved.
+  - **Appearance**: System, Light or Dark look for the app, and the Preview's Space Colour.
+  - **Updates & Version**: this version and build, the Mac it runs on, Check Now with the result shown
+    in place, automatic checks on or off, and a link to what's new in each version.
+  - **Source Code**: open the GitHub repository, download the source as a .zip, or copy the
+    `git clone` command.
+
 ## 1.7.1
 
 ### Fixed

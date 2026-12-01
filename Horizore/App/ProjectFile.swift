@@ -246,6 +246,11 @@ enum ProjectSaveLocation {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
 
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Light, dark or system look, as chosen in Settings ▸ Appearance
+        AppTheme.saved.apply()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         // Last save of the settings (shape, sliders, colour, layout) before the app closes
         model.saveSettings()
@@ -277,48 +282,5 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             return .terminateCancel
         }
-    }
-}
-
-/// The app's Settings window (Horizore ▸ Settings…)
-struct HorizoreSettingsView: View {
-    @State private var folder = ProjectSaveLocation.folder
-    @AppStorage(UpdateChecker.checkAtLaunchKey) private var checkForUpdatesAtLaunch = true
-
-    var body: some View {
-        Form {
-            Section("Projects") {
-                LabeledRow("Save .whsf files to") {
-                    Text(folder?.path ?? "Not chosen yet (asked on first save)")
-                        .foregroundColor(folder == nil ? .secondary : .primary)
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-                HStack {
-                    Button("Change…") {
-                        if let url = ProjectSaveLocation.chooseFolder() { folder = url }
-                    }
-                    Button("Show in Finder") {
-                        if let folder { NSWorkspace.shared.activateFileViewerSelecting([folder]) }
-                    }
-                    .disabled(folder == nil)
-                    Button("Reset") {
-                        ProjectSaveLocation.reset()
-                        folder = nil
-                    }
-                    .disabled(folder == nil)
-                }
-            }
-
-            Section("Updates") {
-                Toggle("Check for updates automatically", isOn: $checkForUpdatesAtLaunch)
-                Text("When Horizore opens, the moment a new version is published, and every 30 minutes. Takes effect the next time Horizore opens. You can always check yourself with Horizore ▸ Check for Updates…")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .groupedFormStyle()
-        .frame(width: 480)
     }
 }

@@ -26,6 +26,7 @@ Inspired by TechHômNay's YouTube Short *"Nếu Bước Qua Một Lỗ Sâu Khô
 - **Automatic updates** from a Supabase server: when a new version is published, running copies show
   it within seconds, with the list of commits. **Download** fetches the installer (`.pkg`) and
   **Install and Quit** saves the settings and runs it.
+- **Settings window (⌘,)** with General, Appearance (light / dark), Updates & Version and Source Code tabs.
 - **Settings are remembered** in a SQLite file. File ▸ Show Settings Database in Finder opens it, for
   example in DBeaver.
 
@@ -76,7 +77,7 @@ Building it yourself in Xcode (above) does not show this warning.
 
 ```
 Horizore/
-  App/             HorizoreApp, ContentView, HelpView, ProjectFile, SettingsDatabase, Compatibility
+  App/             HorizoreApp, ContentView, HelpView, ProjectFile, SettingsDatabase, SettingsView, Compatibility
   Info.plist       the .whsf document type
   POVMinimap/      POVMinimapView      ← Minimap 1 (POV1) and Minimap 2 (POV2): camera, input, Metal ray tracer
   PreviewMinimap/  PreviewMinimapView  ← Preview (the embedding diagram)

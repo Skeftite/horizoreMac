@@ -16,7 +16,7 @@ struct HorizoreApp: App {
         }
 
         Settings {
-            HorizoreSettingsView()
+            HorizoreSettingsView(model: model, updates: model.updates)
         }
     }
 }

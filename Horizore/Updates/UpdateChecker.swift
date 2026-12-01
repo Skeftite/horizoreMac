@@ -106,6 +106,9 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var isDownloading = false
     /// The installer of `available`, once it has been downloaded
     @Published private(set) var downloadedInstaller: URL?
+    /// Result of the last check, in a few words (shown in Settings ▸ Updates & Version)
+    @Published private(set) var lastResult: String?
+    @Published private(set) var lastChecked: Date?
 
     /// Called right before the installer opens, so the app can save its settings
     var prepareForInstall: (() -> Void)?
@@ -146,12 +149,15 @@ final class UpdateChecker: ObservableObject {
 
     // MARK: Checking
 
-    /// Looks for a newer published version. A check the user asked for always reports its result;
-    /// the automatic ones only speak up when there is something new (and not skipped).
-    func check(userInitiated: Bool) async {
+    /// Looks for a newer published version. A check the user asked for always reports its result
+    /// (as an alert, unless `showsAlert` is false because the caller shows `lastResult` itself); the
+    /// automatic ones only speak up when there is something new (and not skipped).
+    func check(userInitiated: Bool, showsAlert: Bool = true) async {
         guard !isChecking else { return }
+        let alerts = userInitiated && showsAlert
         guard UpdateConfig.isConfigured else {
-            if userInitiated {
+            lastResult = "Updates aren't set up yet."
+            if alerts {
                 message = UpdateMessage(
                     title: "Updates aren't set up yet",
                     text: "Add your Supabase project URL and anon key to UpdateConfig in UpdateChecker.swift. See Supabase/PUBLISHING.md."
@@ -168,16 +174,24 @@ final class UpdateChecker: ObservableObject {
             let newest = releases
                 .compactMap { release in release.appVersion.map { (release, $0) } }
                 .max { $0.1 < $1.1 }
-            if let (release, version) = newest, version > current,
-               userInitiated || UserDefaults.standard.string(forKey: Self.skippedKey) != release.version {
-                // Keep a finished download if it is still the same version
-                if available?.version != release.version { downloadedInstaller = nil }
-                available = release
-            } else if userInitiated {
-                message = UpdateMessage(title: "You're up to date", text: "Horizore \(current) is the newest version.")
+            lastChecked = Date()
+            if let (release, version) = newest, version > current {
+                lastResult = "Horizore \(release.version) is available."
+                if userInitiated || UserDefaults.standard.string(forKey: Self.skippedKey) != release.version {
+                    // Keep a finished download if it is still the same version
+                    if available?.version != release.version { downloadedInstaller = nil }
+                    available = release
+                }
+            } else {
+                lastResult = "You're up to date."
+                if alerts {
+                    message = UpdateMessage(title: "You're up to date", text: "Horizore \(current) is the newest version.")
+                }
             }
         } catch {
-            if userInitiated {
+            lastChecked = Date()
+            lastResult = "Couldn't check: \(error.localizedDescription)"
+            if alerts {
                 message = UpdateMessage(title: "Couldn't check for updates", text: error.localizedDescription)
             }
         }
