@@ -72,6 +72,28 @@ extension AppModel {
         )
     }
 
+    /// What a project file would contain right now, without the save date and app version, so two
+    /// snapshots are equal exactly when the project's contents are the same
+    private func projectSnapshot() -> Data? {
+        var contents = project
+        contents.savedAt = Date(timeIntervalSince1970: 0)
+        contents.appVersion = ""
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try? encoder.encode(contents)
+    }
+
+    /// Whether the wormhole settings, colour, layout or objects changed since the project was last
+    /// opened or saved (or since the app started). Moving the cameras doesn't count.
+    var hasUnsavedChanges: Bool {
+        projectSnapshot() != savedProjectSnapshot
+    }
+
+    /// Remembers the current contents as saved
+    func markProjectSaved() {
+        savedProjectSnapshot = projectSnapshot()
+    }
+
     /// The project as pretty-printed JSON
     private func projectData() throws -> Data {
         let encoder = JSONEncoder()
@@ -86,6 +108,7 @@ extension AppModel {
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
         try projectData().write(to: file, options: .atomic)
         projectURL = file
+        markProjectSaved()
         NSDocumentController.shared.noteNewRecentDocumentURL(file)
     }
 
@@ -163,6 +186,7 @@ extension AppModel {
         let loaded = try decoder.decode(HorizoreProject.self, from: data)
         apply(loaded)
         projectURL = file
+        markProjectSaved()
         NSDocumentController.shared.noteNewRecentDocumentURL(file)
         showToast("Opened \(file.deletingPathExtension().lastPathComponent)")
     }
@@ -257,6 +281,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // Nothing changed since the project was opened or saved: just quit
+        guard model.hasUnsavedChanges else { return .terminateNow }
+
         let alert = NSAlert()
         alert.messageText = "Do you want to quit Horizore?"
         alert.informativeText = model.projectURL.map { "Save your changes to \($0.lastPathComponent) before quitting?" }

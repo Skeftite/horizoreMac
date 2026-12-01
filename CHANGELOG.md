@@ -3,6 +3,12 @@
 Versions are `major.minor.fix`: big update → first number, small or medium update → second number,
 bug fix → third number.
 
+## 1.8.1
+
+### Fixed
+- Quitting only asks to save when the project changed since it was opened or saved (or since Horizore
+  started). Moving the cameras doesn't count as a change.
+
 ## 1.8.0
 
 ### Added

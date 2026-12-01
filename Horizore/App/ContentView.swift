@@ -243,6 +243,9 @@ final class AppModel: ObservableObject {
 
     /// The .whsf file that is open (shown in the window title, used by File ▸ Save), if any
     @Published var projectURL: URL?
+    /// The project's contents when it was last opened or saved (or when the app started), to know
+    /// whether quitting should ask to save. See `hasUnsavedChanges`.
+    var savedProjectSnapshot: Data?
 
     // Friendly extras: the help guide and short announcements
     @Published var showHelp = false
@@ -294,6 +297,9 @@ final class AppModel: ObservableObject {
         // An update saves the settings before its installer replaces the app. (They are also saved
         // when the app quits: see AppDelegate.applicationWillTerminate.)
         updates.prepareForInstall = { [weak self] in self?.saveSettings() }
+
+        // Nothing has been changed yet
+        markProjectSaved()
     }
 
     private func scheduleSave() {
