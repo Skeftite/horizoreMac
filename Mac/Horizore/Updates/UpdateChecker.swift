@@ -17,14 +17,15 @@ enum UpdateConfig {
     static var keyIsJWT: Bool { anonKey.hasPrefix("eyJ") }
 }
 
-/// A major.minor.fix version, compared number by number (so 1.10.0 is newer than 1.9.0)
+/// A major.minor.fix version. Compared by the shared core number by number, so 1.10.0 is newer than 1.9.0.
 struct AppVersion: Comparable, CustomStringConvertible {
-    let parts: [Int]
+    /// Always "major.minor.fix" ("1.3" is "1.3.0")
+    let text: String
 
     init?(_ string: String) {
-        let numbers = string.trimmingCharacters(in: .whitespaces).split(separator: ".").map { Int($0) }
-        guard (1...3).contains(numbers.count), !numbers.contains(nil) else { return nil }
-        parts = numbers.compactMap { $0 } + Array(repeating: 0, count: 3 - numbers.count)
+        let normal = coreText { buffer, size in hz_version_normalize(string, buffer, size) }
+        guard hz_version_normalize(string, nil, 0) > 0, !normal.isEmpty else { return nil }
+        text = normal
     }
 
     /// The version of the running app (MARKETING_VERSION)
@@ -34,10 +35,10 @@ struct AppVersion: Comparable, CustomStringConvertible {
     }
 
     static func < (lhs: AppVersion, rhs: AppVersion) -> Bool {
-        lhs.parts.lexicographicallyPrecedes(rhs.parts)
+        hz_version_compare(lhs.text, rhs.text) < 0
     }
 
-    var description: String { parts.map(String.init).joined(separator: ".") }
+    var description: String { text }
 }
 
 /// One row of the `releases` table
@@ -62,16 +63,10 @@ struct Release: Decodable, Identifiable {
     var appVersion: AppVersion? { AppVersion(version) }
 
     /// One entry per non-empty line of the notes, without a leading "-", "*" or "•". An HTML line
-    /// break ("<br>", "<br/>", "<br />") typed in the dashboard counts as a new line too.
+    /// break ("<br>") typed in the dashboard counts as a new line too. Split by the shared core.
     var commits: [String] {
-        let lines = notes.replacingOccurrences(of: "<br\\s*/?>", with: "\n", options: [.regularExpression, .caseInsensitive])
-        return lines.split(whereSeparator: \.isNewline).compactMap { line in
-            var text = line.trimmingCharacters(in: .whitespaces)
-            if let first = text.first, "-*•".contains(first) {
-                text = String(text.dropFirst()).trimmingCharacters(in: .whitespaces)
-            }
-            return text.isEmpty ? nil : text
-        }
+        let joined = coreText { buffer, size in hz_split_commits(notes, buffer, size) }
+        return joined.isEmpty ? [] : joined.components(separatedBy: "\n")
     }
 
     /// The day it was published, e.g. "2026-11-29"
@@ -79,9 +74,8 @@ struct Release: Decodable, Identifiable {
 
     /// Whether this Mac's macOS is new enough for it
     var runsOnThisMac: Bool {
-        guard let minimum = minMacOS.flatMap(AppVersion.init) else { return true }
         let os = ProcessInfo.processInfo.operatingSystemVersion
-        return AppVersion("\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)").map { $0 >= minimum } ?? true
+        return hz_meets_minimum_os("\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", minMacOS ?? "") != 0
     }
 }
 

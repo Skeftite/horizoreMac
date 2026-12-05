@@ -37,9 +37,12 @@ Inspired by TechHômNay's YouTube Short *"Nếu Bước Qua Một Lỗ Sâu Khô
 
 ## Building
 
-1. Open `Horizore.xcodeproj` in Xcode.
+1. Open `Mac/Horizore.xcodeproj` in Xcode.
 2. Choose the **Horizore** scheme and **My Mac**.
 3. Press **⌘R**.
+
+The shared C++ core (`Core/`) is compiled into the app by the project. To build and test only the core:
+`Core/build.sh` (or CMake: `cmake -S Core -B build && cmake --build build && ctest --test-dir build`).
 
 ## Opening a downloaded copy
 
@@ -76,19 +79,21 @@ Building it yourself in Xcode (above) does not show this warning.
 ## Project layout
 
 ```
-Horizore/
-  App/             HorizoreApp, ContentView, HelpView, ProjectFile, SettingsDatabase, SettingsView, Compatibility
-  Info.plist       the .whsf document type
-  POVMinimap/      POVMinimapView      ← Minimap 1 (POV1) and Minimap 2 (POV2): camera, input, Metal ray tracer
-  PreviewMinimap/  PreviewMinimapView  ← Preview (the embedding diagram)
-  Scene/           SceneObjects, TunnelSceneView
-  Updates/         UpdateChecker       ← checks Supabase, live notifications, download and install
-  Assets.xcassets
-Supabase/          schema.sql, realtime.sql, make-pkg.sh, PUBLISHING.md   ← the update server
+Core/        C++17 core shared with the Windows app: tunnel and pit, objects and the width rule, cameras and
+             light-bending projection, .whsf files, versions. Plain C interface in include/horizore/c_api.h.
+Mac/         the macOS app (SwiftUI, liquid glass buttons, Metal). Open Mac/Horizore.xcodeproj.
+  Horizore/
+    App/             HorizoreApp, ContentView, SettingsView, ProjectFile, HelpView...
+    POVMinimap/      POVMinimapView (views 1 and 2, Metal shader), POVCamera
+    PreviewMinimap/  PreviewMinimapView (the embedding diagram)
+    Scene/           SceneObjects: thin Swift wrappers over the core
+    Updates/         UpdateChecker (Supabase)
+    Bridging/        makes the core's C interface visible to Swift
+Supabase/    the update server: schema.sql, realtime.sql, make-pkg.sh, PUBLISHING.md
 ```
 
-Both POV minimaps are the same view with different cameras. The Metal shader is kept as a string inside
-`POVMinimapView.swift` and compiled when the app starts.
+The Windows app lives in its own repository, [HorizoreWindows](https://github.com/Skeftite/HorizoreWindows), and
+uses the same core.
 
 ## Updates
 
@@ -96,7 +101,7 @@ Horizore checks for new versions on a Supabase project: when it opens, live whil
 Realtime) and every 30 minutes. Turn this off in **Horizore ▸ Settings ▸ Updates**, or check any time
 with **Horizore ▸ Check for Updates…**. Settings are kept across updates.
 
-The project URL and public (publishable) key are in `UpdateConfig` in `Horizore/Updates/UpdateChecker.swift`.
+The project URL and public (publishable) key are in `UpdateConfig` in `Mac/Horizore/Updates/UpdateChecker.swift`.
 To set up a server or publish a release, follow [Supabase/PUBLISHING.md](Supabase/PUBLISHING.md).
 The secret / service-role key never goes in the app or the repo.
 

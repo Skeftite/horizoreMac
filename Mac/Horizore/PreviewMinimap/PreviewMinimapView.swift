@@ -87,7 +87,7 @@ struct PreviewMinimapView: View {
     /// Where the observer of each POV minimap is (the first one and the second one)
     @ObservedObject var explorer = ExplorerState()
     @ObservedObject var secondExplorer = ExplorerState()
-    @ObservedObject var objects = ObjectStore()
+    @ObservedObject var objects: ObjectStore
 
     static let defaultSpaceColor = Color(red: 0.86, green: 0.87, blue: 0.86)
 
@@ -590,7 +590,7 @@ struct PreviewMinimapView: View {
 }
 
 #Preview {
-    PreviewMinimapView(sharpness: 0.5, length: 10, radius: 1.5, wormholeShape: .hourglass)
+    PreviewMinimapView(sharpness: 0.5, length: 10, radius: 1.5, wormholeShape: .hourglass, objects: ObjectStore(core: CoreHandle()))
         .frame(width: 450, height: 195)
         .padding()
 }

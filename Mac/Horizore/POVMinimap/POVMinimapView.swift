@@ -12,16 +12,6 @@ import simd
 // A/D strafe, E/Q fly up/down, double-click resets.
 // Walk into the wormhole to arrive in the other world, then turn around to see it behind you.
 
-/// Everything the shader needs from the SwiftUI controls.
-private struct POVParams {
-    var radius: Double = 1.5
-    var length: Double = 10
-    var sharpness: Double = 0.5
-    var shape: WormholeShape = .hourglass
-    /// Tunnel reach 0...100; the worlds are only connected at 100
-    var reach: Double = 100
-}
-
 enum POVKey {
     case forward, back, left, right, up, down
 
@@ -38,672 +28,12 @@ enum POVKey {
     }
 }
 
-/// The throat profile r(l), computed exactly like `rad` in the shader, so the camera, the gizmo and the
-/// picking know where things really are.
-struct WormholeProfile {
-    var shape: WormholeShape = .hourglass
-    var sharpness = 0.5
-    var throat = 1.5
-    var flat = 0.5
-    /// How much of a tunnel there is: 1 from length 4 up, 0 at length 0, where the two worlds are
-    /// glued directly together and light passes straight through without bending
-    var tunnel = 1.0
-
-    /// 0...1 tunnel amount for a tunnel length (eased, so it fades out smoothly below length 4)
-    static func tunnelAmount(length: Double) -> Double {
-        let x = min(max(length / 4, 0), 1)
-        return x * x * (3 - 2 * x)
-    }
-
-    /// Areal radius at proper distance `l` from the throat
-    func areal(_ l: Double) -> Double {
-        let b = throat
-        let d = max(abs(l) - flat, 0)
-        func flare(_ w: Double) -> Double {
-            let width = max(w * tunnel, 0.02)
-            return b + d - width * (1 - exp(-d / width))
-        }
-        func mix(_ a: Double, _ c: Double, _ t: Double) -> Double { a + (c - a) * t }
-        switch shape {
-        case .hourglass:
-            return flare(b * mix(2.0, 0.08, sharpness))
-        case .flaredFunnel:
-            let p = mix(1.0, mix(2.0, 1.0, sharpness), tunnel)
-            return pow(pow(b, p) + pow(d, p), 1 / p)
-        case .exponential:
-            return flare(b * mix(2.0, 0.08, sharpness * (2 - sharpness)))
-        case .cylindrical:
-            return flare(b * mix(1.5, 0.08, sharpness))
-        }
-    }
-}
-
-/// The three axes of the move gizmo. Named like Blender: Z is up, X is the red floor line and Y the
-/// green one (which runs along the scene's z direction).
-enum GizmoAxis: CaseIterable {
-    case x, y, z
-
-    var vector: SIMD3<Double> {
-        switch self {
-        case .x: return SIMD3(1, 0, 0)
-        case .y: return SIMD3(0, 0, 1)
-        case .z: return SIMD3(0, 1, 0)
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .x: return "X"
-        case .y: return "Y"
-        case .z: return "Z"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .x: return Color(red: 0.86, green: 0.22, blue: 0.28)
-        case .y: return Color(red: 0.55, green: 0.80, blue: 0.22)
-        case .z: return Color(red: 0.24, green: 0.55, blue: 0.95)
-        }
-    }
-}
-
-extension SceneObject {
-    /// Distance along a straight ray (unit `direction`) to where it enters this object, if it does.
-    func hitDistance(from origin: SIMD3<Double>, direction d: SIMD3<Double>) -> Double? {
-        var t: Double?
-        if kind == .sphere {
-            let oc = origin - position
-            let b = simd_dot(oc, d)
-            let disc = b * b - (simd_dot(oc, oc) - size * size)
-            if disc >= 0 { t = -b - disc.squareRoot() }
-        } else {
-            // Axis-aligned box (also used for the cylinder)
-            let h = halfExtents
-            var tMin = -Double.infinity
-            var tMax = Double.infinity
-            for axis in 0..<3 {
-                if abs(d[axis]) < 1e-9 {
-                    if abs(origin[axis] - position[axis]) > h[axis] { tMin = .infinity }
-                } else {
-                    let t0 = (position[axis] - h[axis] - origin[axis]) / d[axis]
-                    let t1 = (position[axis] + h[axis] - origin[axis]) / d[axis]
-                    tMin = max(tMin, min(t0, t1))
-                    tMax = min(tMax, max(t0, t1))
-                }
-            }
-            if tMin <= tMax { t = tMin }
-        }
-        guard let t, t > 0 else { return nil }
-        return t
-    }
-}
-
-/// A gizmo drag in progress: which way the object moves in the world per unit of mouse travel.
-struct GizmoDrag {
-    var vector: SIMD3<Double>
-    var screenDirection: CGPoint
-    var pixelsPerUnit: Double
-    /// True while the object is on the other side of the wormhole from where the drag started
-    var crossed = false
-}
-
-/// First-person camera state shared by the keyboard handler, the drag gesture, the renderer and the HUD.
-///
-/// The camera lives at proper distance `distance` from the throat, on the side given by
-/// `inOtherWorld`, in direction `positionDir` as seen from the wormhole centre. The look direction
-/// is expressed in the coordinates of the world the camera is currently in.
-/// Only what the views show is @Published (distance, world, crossings); the look direction and the
-/// rest change every frame and are read directly by the renderer, so they don't trigger redraws.
-final class POVCamera: ObservableObject {
-    static let startDistance = 12.0
-    static let pitchRange = -1.5...1.5
-    /// Plaza / sea level relative to the wormhole centre (must match GROUND in the shader)
-    static let groundLevel = -2.0
-    private static let maxDistance = 60.0
-    private static let moveSpeed = 5.0   // units per second
-    private static let easeTime = 0.1     // seconds to reach full speed or stop
-    private static let dragSensitivity = 0.006   // radians per point dragged
-
-    var yaw = 0.0
-    var pitch = 0.0
-    @Published var distance = POVCamera.startDistance
-    @Published var inOtherWorld = false
-    /// How many times the camera has gone through the wormhole
-    @Published var crossings = 0
-    var positionDir = SIMD3<Double>(0, 0, 1)
-
-    var pressed: Set<POVKey> = []
-    weak var view: NSView?
-    /// Shape of the wormhole, refreshed every frame by the renderer
-    var profile = WormholeProfile()
-    /// Whether the tunnel reaches the other world, refreshed every frame by the renderer
-    var connected = true
-    /// The pit in the ground and how far the wormhole's centre is below its usual place. Set it with
-    /// `setPit` so the camera stays where it is in the world when the centre moves.
-    private(set) var pit = TunnelPit()
-    /// World this camera starts in and returns to on reset (the second minimap starts in world B)
-    var homeInOtherWorld = false
-    /// Colour of this observer's own dot: white for the first POV minimap, black for the second
-    var avatarIsBlack = false
-    static let fov = 60.0 * Double.pi / 180
-    /// Current velocity as a fraction of full speed; eases toward the keys held for smooth starts and stops
-    private var velocity = SIMD3<Double>(0, 0, 0)
-    /// Receives the camera's progress between the worlds for the embedding minimap
-    var explorer: ExplorerState?
-
-    /// Copies the camera position into the shared explorer state.
-    func publish() {
-        explorer?.signedDistance = signedDistance
-        explorer?.azimuth = atan2(positionDir.z, positionDir.x)
-    }
-
-    /// Unit look direction; yaw 0 / pitch 0 looks along -z, toward the wormhole at the start.
-    var forward: SIMD3<Double> {
-        SIMD3(sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
-    }
-
-    var right: SIMD3<Double> {
-        SIMD3(cos(yaw), 0, sin(yaw))
-    }
-
-    /// The glue between the worlds reverses orientation, so the other world is drawn mirrored
-    /// (screen-right = -right) to keep the picture continuous while crossing. Sideways controls
-    /// follow the screen, hence this factor.
-    var handedness: Double { inOtherWorld ? -1 : 1 }
-
-    /// Signed distance for display and the shader: negative in the other world.
-    var signedDistance: Double {
-        (inOtherWorld ? -1 : 1) * max(distance, 0.001)
-    }
-
-    func reset() {
-        yaw = 0
-        pitch = 0
-        inOtherWorld = homeInOtherWorld
-        placeAtStart()
-        velocity = SIMD3(0, 0, 0)
-        publish()
-    }
-
-    /// Position of the camera relative to the wormhole's current centre, in the coordinates of its
-    /// own world. (World coordinates, as used by objects and the ground, are this minus the drop.)
-    var worldPosition: SIMD3<Double> { positionDir * profile.areal(distance) }
-
-    /// Shift from world coordinates to coordinates centred on the wormhole
-    private var centerShift: SIMD3<Double> { SIMD3(0, pit.drop, 0) }
-
-    /// Puts the camera at a point given relative to the wormhole's centre.
-    private func place(relative p: SIMD3<Double>) {
-        let r = simd_length(p)
-        guard r > 1e-9 else { return }
-        positionDir = p / r
-        // Proper distance with this areal radius (areal grows with distance, so bisect)
-        var lo = 0.0, hi = max(r * 2 + profile.flat + profile.throat, 1)
-        if r <= profile.areal(0) {
-            distance = 0.001
-            return
-        }
-        for _ in 0..<50 {
-            let mid = (lo + hi) / 2
-            if profile.areal(mid) < r { lo = mid } else { hi = mid }
-        }
-        distance = (lo + hi) / 2
-    }
-
-    /// The start position: eye level, `startDistance` in front of the wormhole's usual place
-    private func placeAtStart() {
-        place(relative: SIMD3(0, 0, Self.startDistance) + centerShift)
-    }
-
-    /// Updates the pit and moves the camera's coordinates with the wormhole's centre, so it stays at
-    /// the same place in the world.
-    func setPit(_ newPit: TunnelPit) {
-        guard newPit != pit else { return }
-        let oldDrop = pit.drop
-        let world = worldPosition - centerShift
-        pit = newPit
-        if newPit.drop != oldDrop {
-            place(relative: world + centerShift)
-            publish()
-        }
-    }
-
-    /// Lowest the camera may go at a point (relative to the centre): one unit above the ground or the
-    /// pit's floor.
-    private func isAboveGround(_ p: SIMD3<Double>) -> Bool {
-        let world = p - centerShift
-        return world.y > Self.groundLevel - pit.depth(atX: world.x, z: world.z) + 1
-    }
-
-    /// Right and up vectors exactly as the shader builds them (the other world is drawn mirrored).
-    func screenBasis() -> (right: SIMD3<Double>, up: SIMD3<Double>) {
-        let right0 = simd_normalize(simd_cross(forward, SIMD3(0, 1, 0)))
-        let up = simd_cross(right0, forward)
-        return (inOtherWorld ? -right0 : right0, up)
-    }
-
-    /// Screen position (points, origin top-left) of a look direction in the camera's world.
-    private func screenPoint(ofDirection d: SIMD3<Double>, size: CGSize) -> CGPoint? {
-        guard size.width > 0, size.height > 0 else { return nil }
-        let depth = simd_dot(d, forward)
-        guard depth > 0.05 else { return nil }
-        let basis = screenBasis()
-        let tanHalf = tan(Self.fov / 2)
-        let aspect = Double(size.width / size.height)
-        let x = simd_dot(d, basis.right) / (depth * tanHalf * aspect)
-        let y = simd_dot(d, basis.up) / (depth * tanHalf)
-        return CGPoint(x: (x * 0.5 + 0.5) * Double(size.width), y: (0.5 - y * 0.5) * Double(size.height))
-    }
-
-    /// Screen position (points, origin top-left) where a point of world A or B is seen, following
-    /// the light through the wormhole exactly like the shader does (see `walkLight`).
-    ///
-    /// Light from the point reaches the camera in the plane through the wormhole centre, the camera
-    /// and the point. In that plane a ray is fixed by its launch angle alpha (0 = straight at the
-    /// throat, pi = straight away). Following rays of growing alpha, the place where they reach the
-    /// point's angle psi moves steadily outward: from far away in the other world, in to the throat,
-    /// then out again on the camera's side. So alpha is a simple root to find. This gives the main image
-    /// (the one seen without circling the wormhole).
-    func project(_ worldPoint: SIMD3<Double>, otherWorld: Bool, size: CGSize) -> CGPoint? {
-        let er = positionDir
-        // The light is followed in coordinates centred on the wormhole
-        let p = worldPoint + centerShift
-        let r = simd_length(p)
-        guard r > 1e-6 else { return nil }
-        // A world the tunnel does not reach cannot be seen from here
-        if !connected && otherWorld != inOtherWorld { return nil }
-        let pHat = p / r
-        let along = simd_dot(pHat, er)
-        let side = pHat - along * er
-        guard simd_length(side) > 1e-6 else {
-            // On the axis through the camera: seen straight ahead along it (or not at all)
-            if otherWorld != inOtherWorld { return screenPoint(ofDirection: -er, size: size) }
-            return screenPoint(ofDirection: simd_normalize(p - worldPosition), size: size)
-        }
-        let et = simd_normalize(side)
-        let targetPsi = acos(min(max(along, -1), 1))
-        let targetFar = otherWorld != inOtherWorld
-        let target = targetFar ? -r : r
-
-        // Signed distance from the centre at which the ray reaches angle targetPsi: negative in the
-        // other world, ±infinity if it never gets there.
-        func reach(_ alpha: Double) -> Double {
-            var result = Double.infinity
-            var lastFar = false
-            walkLight(alpha: alpha) { a, b in
-                lastFar = b.far
-                guard a.psi <= targetPsi, targetPsi <= b.psi else { return false }
-                // Where the straight piece a -> b crosses the line at angle targetPsi
-                let u = SIMD2(cos(targetPsi), sin(targetPsi))
-                let e = b.point - a.point
-                let denom = e.x * u.y - e.y * u.x
-                var t = 0.0
-                if abs(denom) > 1e-12 { t = min(max((a.point.y * u.x - a.point.x * u.y) / denom, 0), 1) }
-                let hit = a.point + e * t
-                let far = t < 0.5 ? a.far : b.far
-                result = (far ? -1 : 1) * simd_length(hit)
-                return true
-            }
-            if result.isInfinite { return lastFar ? -.infinity : .infinity }
-            return result
-        }
-
-        // Bracket the answer around the straight-line guess (exact far from the throat), then refine
-        // with regula falsi (Illinois variant), falling back to bisection where a ray never gets there.
-        let straight = simd_normalize(p - worldPosition)
-        let guess = acos(min(max(-simd_dot(straight, er), -1), 1))
-        var lo = max(guess - 0.15, 0), hi = min(guess + 0.15, Double.pi)
-        var fLo = reach(lo) - target, fHi = reach(hi) - target
-        if fLo >= 0 { lo = 0; fLo = -.infinity }
-        if fHi < 0 { hi = Double.pi; fHi = .infinity }
-        var alpha = (lo + hi) / 2
-        var lastMove = 0
-        for _ in 0..<30 {
-            if fLo.isFinite && fHi.isFinite && fHi > fLo {
-                alpha = (lo * fHi - hi * fLo) / (fHi - fLo)
-            } else {
-                alpha = (lo + hi) / 2
-            }
-            let f = reach(alpha) - target
-            if abs(f) < 1e-4 * max(r, 1) || hi - lo < 1e-7 { break }
-            if f < 0 {
-                lo = alpha; fLo = f
-                if lastMove == -1 && fHi.isFinite { fHi /= 2 }
-                lastMove = -1
-            } else {
-                hi = alpha; fHi = f
-                if lastMove == 1 && fLo.isFinite { fLo /= 2 }
-                lastMove = 1
-            }
-        }
-        // Only accept it if the ray really reaches the point (not just the edge of where rays can go)
-        guard abs(reach(alpha) - target) < max(0.05, 0.02 * r) else { return nil }
-        return screenPoint(ofDirection: -cos(alpha) * er + sin(alpha) * et, size: size)
-    }
-
-    /// Direction of the (straight) ray through a pixel.
-    func ray(through point: CGPoint, size: CGSize) -> SIMD3<Double> {
-        let tanHalf = tan(Self.fov / 2)
-        let aspect = Double(size.width / size.height)
-        let ux = Double(point.x / size.width) * 2 - 1
-        let uy = 1 - Double(point.y / size.height) * 2
-        let basis = screenBasis()
-        return simd_normalize(forward + ux * tanHalf * aspect * basis.right + uy * tanHalf * basis.up)
-    }
-
-    /// The object under a pixel, if any, in either world: follows the light through the wormhole
-    /// like the shader, so it picks what is actually drawn there.
-    func pick(at point: CGPoint, size: CGSize, objects: ObjectStore) -> UUID? {
-        let er = positionDir
-        let d = ray(through: point, size: size)
-        let cosA = -simd_dot(d, er)
-        let sinA = max(0, 1 - cosA * cosA).squareRoot()
-        let et = sinA > 1e-4 ? (d + cosA * er) / sinA : simd_normalize(simd_cross(er, SIMD3(0, 1, 0)))
-        var found: UUID?
-        walkLight(alpha: acos(min(max(cosA, -1), 1))) { a, b in
-            guard a.far == b.far else { return false }   // the step through the throat
-            // Objects are in world coordinates, the light path is centred on the wormhole
-            let from = a.point.x * er + a.point.y * et - centerShift
-            let to = b.point.x * er + b.point.y * et - centerShift
-            let length = simd_length(to - from)
-            guard length > 1e-9 else { return false }
-            let direction = (to - from) / length
-            let world = inOtherWorld != a.far
-            var best: (t: Double, id: UUID)?
-            for object in objects.objects where object.inOtherWorld == world {
-                if let t = object.hitDistance(from: from, direction: direction), t <= length, t < (best?.t ?? .infinity) {
-                    best = (t, object.id)
-                }
-            }
-            found = best?.id
-            return found != nil
-        }
-        return found
-    }
-
-    /// A point on a light path, in the plane of the ray: `point` = r (cos psi, sin psi) with r the
-    /// areal radius, `far` = on the other side of the throat from the camera.
-    struct LightPoint {
-        var point: SIMD2<Double>
-        var psi: Double
-        var far: Bool
-    }
-
-    /// Follows the light ray that leaves the camera at angle `alpha` from the inward radial direction,
-    /// step by step exactly like `traceRay` in the shader, and hands each straight piece to `visit`
-    /// (return true to stop). Past the curved region the ray is straight; that last piece is long.
-    func walkLight(alpha: Double, visit: (LightPoint, LightPoint) -> Bool) {
-        let profile = profile
-        func drad(_ l: Double) -> Double { (profile.areal(l + 0.01) - profile.areal(l - 0.01)) / 0.02 }
-        let cosA = cos(alpha)
-        let sinA = sin(alpha)
-        var l = max(distance, 0.001)
-        let L = profile.areal(l) * sinA
-        var pl = -cosA
-        var psi = 0.0
-        let exitR = 28.0
-        // r(l) and r'(l) at the current l, carried over between steps (each costs exp() calls)
-        var r = profile.areal(l)
-        var slope = drad(l)
-        func current() -> LightPoint {
-            LightPoint(point: SIMD2(cos(psi), sin(psi)) * r, psi: psi, far: l < 0)
-        }
-        var previous = current()
-        var exited = false
-        for _ in 0..<600 {
-            if r > exitR && l * pl > 0 { exited = true; break }
-            if abs(l) < profile.flat {
-                if abs(pl) < 1e-5 { return }   // circles the tube forever
-                let target = pl > 0 ? profile.flat : -profile.flat
-                psi += L / (r * r) * (target - l) / pl
-                l = target
-                r = profile.areal(l)
-                slope = drad(l)
-            } else {
-                let h = min(max(0.06 * r, 0.04), 2.0)
-                pl += 0.5 * h * L * L * slope / (r * r * r)
-                l += h * pl
-                let r2 = profile.areal(l)
-                psi += 0.5 * h * L * (1 / (r * r) + 1 / (r2 * r2))
-                slope = drad(l)
-                pl += 0.5 * h * L * L * slope / (r2 * r2 * r2)
-                r = r2
-            }
-            let next = current()
-            if visit(previous, next) { return }
-            previous = next
-        }
-        guard exited else { return }
-        // Straight on from here, in the plane of the ray
-        let radialSpeed = l >= 0 ? pl : -pl
-        let eR = SIMD2(cos(psi), sin(psi))
-        let eP = SIMD2(-sin(psi), cos(psi))
-        let dir = simd_normalize(radialSpeed * eR + (L / r) * eP)
-        let end = previous.point + dir * 2000
-        // The straight piece turns by less than pi, so its end angle follows from the cross product
-        let turn = atan2(previous.point.x * end.y - previous.point.y * end.x, simd_dot(previous.point, end))
-        _ = visit(previous, LightPoint(point: end, psi: psi + turn, far: previous.far))
-    }
-
-    /// Length of the gizmo arrows in world units
-    static func gizmoLength(for object: SceneObject) -> Double { max(1.8, object.size * 2.2) }
-
-    /// Screen segments of the three gizmo arrows of an object in this camera's world.
-    func gizmoSegments(for object: SceneObject, size: CGSize) -> [(axis: GizmoAxis, from: CGPoint, to: CGPoint)] {
-        // Following the light to each point is costly and the overlay redraws every frame, so the
-        // result is kept until the camera, the object or the wormhole changes.
-        let key = GizmoCacheKey(
-            yaw: yaw, pitch: pitch, distance: distance, inOtherWorld: inOtherWorld, positionDir: positionDir,
-            shape: profile.shape, sharpness: profile.sharpness, throat: profile.throat, flat: profile.flat,
-            drop: pit.drop, object: object.id, position: object.position, objectInOtherWorld: object.inOtherWorld,
-            objectSize: object.size, width: Double(size.width), height: Double(size.height)
-        )
-        if let cached = gizmoCache, cached.key == key { return cached.segments }
-        var segments: [(axis: GizmoAxis, from: CGPoint, to: CGPoint)] = []
-        if let from = project(object.position, otherWorld: object.inOtherWorld, size: size) {
-            segments = GizmoAxis.allCases.compactMap { axis in
-                let tip = object.position + axis.vector * Self.gizmoLength(for: object)
-                guard let to = project(tip, otherWorld: object.inOtherWorld, size: size) else { return nil }
-                return (axis, from, to)
-            }
-        }
-        gizmoCache = (key, segments)
-        return segments
-    }
-
-    /// Everything the gizmo's screen position depends on
-    private struct GizmoCacheKey: Equatable {
-        var yaw, pitch, distance: Double
-        var inOtherWorld: Bool
-        var positionDir: SIMD3<Double>
-        var shape: WormholeShape
-        var sharpness, throat, flat, drop: Double
-        var object: UUID
-        var position: SIMD3<Double>
-        var objectInOtherWorld: Bool
-        var objectSize, width, height: Double
-    }
-    private var gizmoCache: (key: GizmoCacheKey, segments: [(axis: GizmoAxis, from: CGPoint, to: CGPoint)])?
-
-    /// The gizmo arrow near a point, if any (within a few points of its line).
-    func hitGizmo(at point: CGPoint, size: CGSize, object: SceneObject) -> GizmoAxis? {
-        var best: (axis: GizmoAxis, distance: Double)?
-        for segment in gizmoSegments(for: object, size: size) {
-            let ax = Double(segment.from.x), ay = Double(segment.from.y)
-            let dx = Double(segment.to.x) - ax, dy = Double(segment.to.y) - ay
-            let lengthSquared = dx * dx + dy * dy
-            guard lengthSquared > 4 else { continue }
-            let t = min(max(((Double(point.x) - ax) * dx + (Double(point.y) - ay) * dy) / lengthSquared, 0), 1)
-            let distance = hypot(Double(point.x) - (ax + t * dx), Double(point.y) - (ay + t * dy))
-            if distance < 9, distance < (best?.distance ?? .infinity) { best = (segment.axis, distance) }
-        }
-        return best?.axis
-    }
-
-    /// Screen direction and pixels per world unit of a world vector at a position, if it is visible.
-    private func measure(_ position: SIMD3<Double>, _ vector: SIMD3<Double>, otherWorld: Bool, size: CGSize) -> (direction: CGPoint, pixelsPerUnit: Double)? {
-        guard let a = project(position, otherWorld: otherWorld, size: size),
-              let b = project(position + vector, otherWorld: otherWorld, size: size) else { return nil }
-        let vx = Double(b.x - a.x), vy = Double(b.y - a.y)
-        let length = (vx * vx + vy * vy).squareRoot()
-        guard length > 2 else { return nil }   // the arrow points almost at the camera
-        return (CGPoint(x: vx / length, y: vy / length), length)
-    }
-
-    /// Starts dragging an object along a gizmo arrow.
-    func beginGizmoDrag(_ object: SceneObject, axis: GizmoAxis, size: CGSize) -> GizmoDrag? {
-        guard let m = measure(object.position, axis.vector, otherWorld: object.inOtherWorld, size: size) else { return nil }
-        return GizmoDrag(vector: axis.vector, screenDirection: m.direction, pixelsPerUnit: m.pixelsPerUnit)
-    }
-
-    /// Moves the dragged object by a mouse movement (points, y down). The object keeps following the
-    /// drag after it falls through the wormhole: the direction of travel is mirrored through the mouth
-    /// so it carries on moving forward (outward) in the other world, with the screen direction and
-    /// scale it had just before crossing. (It may still be visible through the wormhole, but that image
-    /// is mirrored: measuring it would turn the same mouse movement around and push the object straight
-    /// back, so it would flicker between the worlds.)
-    func continueGizmoDrag(_ drag: inout GizmoDrag, id: UUID, mouseDelta: CGPoint, size: CGSize, store: ObjectStore) {
-        guard let object = store.objects.first(where: { $0.id == id }) else { return }
-        if !drag.crossed, let m = measure(object.position, drag.vector, otherWorld: object.inOtherWorld, size: size) {
-            // Close to the throat the lens can flip the measured direction; keep the old one then
-            let agrees = m.direction.x * drag.screenDirection.x + m.direction.y * drag.screenDirection.y > 0
-            if agrees {
-                drag.screenDirection = m.direction
-                drag.pixelsPerUnit = m.pixelsPerUnit
-            }
-        }
-        let pixels = Double(mouseDelta.x * drag.screenDirection.x + mouseDelta.y * drag.screenDirection.y)
-        let units = pixels / drag.pixelsPerUnit
-        if store.translate(id, by: drag.vector * units) {
-            let crossing = store.lastCrossDirection
-            drag.vector -= 2 * simd_dot(drag.vector, crossing) * crossing
-            drag.crossed.toggle()
-        }
-    }
-
-    /// Puts the camera at its start position in the chosen world, looking at the wormhole.
-    func jump(toOtherWorld other: Bool) {
-        yaw = 0
-        pitch = 0
-        inOtherWorld = other
-        placeAtStart()
-        velocity = SIMD3(0, 0, 0)
-        publish()
-    }
-
-    /// Turns the view 180° in place.
-    func turnAround() {
-        yaw += .pi
-    }
-
-    /// Lets the Metal view receive key presses.
-    func focus() {
-        guard let view, view.window?.firstResponder !== view else { return }
-        view.window?.makeFirstResponder(view)
-    }
-
-    /// Right-drag: turn the head in place. Dragging pulls the scene along with the pointer.
-    func look(dx: Double, dy: Double) {
-        yaw -= handedness * dx * Self.dragSensitivity
-        pitch = min(max(pitch + dy * Self.dragSensitivity, Self.pitchRange.lowerBound), Self.pitchRange.upperBound)
-    }
-
-    /// Left-drag: swing the camera around the wormhole while looking at it.
-    func orbit(dx: Double, dy: Double) {
-        let er = positionDir
-        let newYaw = atan2(er.x, er.z) - handedness * dx * Self.dragSensitivity
-        var newPitch = min(max(asin(min(max(er.y, -1), 1)) + dy * Self.dragSensitivity, -1.4), 1.4)
-
-        let areal = profile.areal(distance)
-        let candidate = SIMD3(sin(newYaw) * cos(newPitch), sin(newPitch), cos(newYaw) * cos(newPitch))
-        if !isAboveGround(areal * candidate) {
-            // Would dip below the ground: keep the old height and only turn sideways
-            newPitch = asin(min(max(er.y, -1), 1))
-        }
-        let newDir = SIMD3(sin(newYaw) * cos(newPitch), sin(newPitch), cos(newYaw) * cos(newPitch))
-
-        // Orbiting always keeps the wormhole in the middle of the view. Carrying the old look direction
-        // along instead would look like turning your head whenever you face away from the wormhole
-        // (for example right after walking through it).
-        let f = -newDir
-        yaw = atan2(f.x, -f.z)
-        pitch = asin(min(max(f.y, -1), 1))
-        positionDir = newDir
-        publish()
-    }
-
-    func step(dt: Double) {
-        var target = SIMD3<Double>(0, 0, 0)
-        if pressed.contains(.forward) { target += forward }
-        if pressed.contains(.back) { target -= forward }
-        if pressed.contains(.right) { target += right * handedness }
-        if pressed.contains(.left) { target -= right * handedness }
-        if pressed.contains(.up) { target += SIMD3(0, 1, 0) }
-        if pressed.contains(.down) { target -= SIMD3(0, 1, 0) }
-        if simd_length(target) > 1e-9 { target = simd_normalize(target) }
-
-        // Ease toward the wanted velocity (about 0.1 s) instead of jumping to full speed
-        velocity += (target - velocity) * (1 - exp(-dt / Self.easeTime))
-        if simd_length(velocity) < 1e-3 && simd_length(target) < 1e-9 {
-            velocity = SIMD3(0, 0, 0)
-            return
-        }
-
-        let ds = Self.moveSpeed * dt
-        let er = positionDir
-
-        // The radial part of the motion changes the distance to the throat, the rest swings the
-        // camera around the wormhole (angle = arc length / areal radius)
-        let radial = simd_dot(velocity, er)
-        let tangent = velocity - radial * er
-        let tangentLength = simd_length(tangent)
-        var newDir = er
-        if tangentLength > 1e-9 {
-            let areal = profile.areal(distance)
-            let phi = tangentLength * ds / areal
-            newDir = simd_normalize(er * cos(phi) + tangent / tangentLength * sin(phi))
-        }
-        let newDistance = distance + radial * ds
-
-        // Do not let the camera sink below the ground; stop dead instead of sliding along it
-        let arealNew = profile.areal(max(newDistance, 0))
-        guard isAboveGround(arealNew * newDir) else {
-            velocity = SIMD3(0, 0, 0)
-            return
-        }
-
-        // The tunnel does not reach the other world: its closed end stops the camera
-        if newDistance < 0 && !connected {
-            velocity = SIMD3(0, 0, 0)
-            return
-        }
-
-        positionDir = newDir
-        if newDistance < 0 {
-            // Through the throat: arrive in the other world, still moving forward (now outward).
-            // Look direction and velocity get the same reflection of their radial part.
-            let f = forward
-            let mirrored = f - 2 * simd_dot(f, newDir) * newDir
-            yaw = atan2(mirrored.x, -mirrored.z)
-            pitch = asin(min(max(mirrored.y, -1), 1))
-            velocity -= 2 * simd_dot(velocity, newDir) * newDir
-            inOtherWorld.toggle()
-            distance = -newDistance
-            crossings += 1
-        } else {
-            distance = min(newDistance, Self.maxDistance)
-        }
-        publish()
-    }
-}
-
 /// MTKView that reports W/A/S/D presses and mouse drags to the camera, and drives the object gizmo.
 private final class POVKeyView: MTKView {
     var camera: POVCamera?
     var objects: ObjectStore?
 
-    private var gizmoDrag: GizmoDrag?
+    private var draggingGizmo = false
     private var orbiting = false
     private var didDrag = false
 
@@ -723,14 +53,12 @@ private final class POVKeyView: MTKView {
             camera.reset()
             return
         }
-        gizmoDrag = nil
+        draggingGizmo = false
         didDrag = false
         orbiting = true
         // Grabbing a gizmo arrow of the selected object starts moving it instead of orbiting
-        if let objects, let selected = objects.selected,
-           let axis = camera.hitGizmo(at: topLeft(event), size: bounds.size, object: selected),
-           let drag = camera.beginGizmoDrag(selected, axis: axis, size: bounds.size) {
-            gizmoDrag = drag
+        if camera.beginGizmoDrag(at: topLeft(event), size: bounds.size) {
+            draggingGizmo = true
             orbiting = false
         }
     }
@@ -738,21 +66,19 @@ private final class POVKeyView: MTKView {
     override func mouseDragged(with event: NSEvent) {
         guard interactive, let camera else { return }
         didDrag = true
-        if var drag = gizmoDrag, let objects, let id = objects.selectedID {
+        if draggingGizmo, let objects {
             // Keeps going even after the object falls through into the other world
-            camera.continueGizmoDrag(
-                &drag, id: id,
-                mouseDelta: CGPoint(x: event.deltaX, y: event.deltaY),
-                size: bounds.size, store: objects
-            )
-            gizmoDrag = drag
+            camera.dragGizmo(mouseDelta: CGPoint(x: event.deltaX, y: event.deltaY), size: bounds.size, objects: objects)
         } else if orbiting {
             camera.orbit(dx: Double(event.deltaX), dy: Double(event.deltaY))
         }
     }
 
     override func mouseUp(with event: NSEvent) {
-        defer { gizmoDrag = nil }
+        defer {
+            if draggingGizmo { camera?.endGizmoDrag() }
+            draggingGizmo = false
+        }
         guard interactive, let camera, let objects, orbiting, !didDrag else { return }
         // A plain click selects the object under the pointer (or clears the selection)
         objects.select(camera.pick(at: topLeft(event), size: bounds.size, objects: objects))
@@ -771,7 +97,7 @@ private final class POVKeyView: MTKView {
     override func keyDown(with event: NSEvent) {
         guard interactive else { return }
         if let key = POVKey(keyCode: event.keyCode) {
-            camera?.pressed.insert(key)
+            camera?.press(key, down: true)
         } else {
             super.keyDown(with: event)
         }
@@ -780,56 +106,16 @@ private final class POVKeyView: MTKView {
     override func keyUp(with event: NSEvent) {
         guard interactive else { return }
         if let key = POVKey(keyCode: event.keyCode) {
-            camera?.pressed.remove(key)
+            camera?.press(key, down: false)
         } else {
             super.keyUp(with: event)
         }
     }
 
     override func resignFirstResponder() -> Bool {
-        camera?.pressed.removeAll()
+        camera?.releaseKeys()
         return super.resignFirstResponder()
     }
-}
-
-/// Memory layout must match `Uniforms` in the Metal source below (23 four-byte fields).
-private struct POVUniforms {
-    var resX: Float
-    var resY: Float
-    var erX: Float
-    var erY: Float
-    var erZ: Float
-    var fwdX: Float
-    var fwdY: Float
-    var fwdZ: Float
-    var throat: Float
-    var flat: Float
-    var sharp: Float
-    var shape: Int32
-    var camPos: Float
-    var time: Float
-    var fov: Float
-    var objectCount: Int32
-    var avatarDark: Float
-    var connected: Float
-    var pitDepth: Float
-    var pitSpread: Float
-    var pitK: Float
-    var pitShade: Float
-    var drop: Float
-    var tunnel: Float
-}
-
-/// Memory layout must match `GPUObject` in the Metal source (8 four-byte fields).
-private struct POVGPUObject {
-    var x: Float = 0
-    var y: Float = 0
-    var z: Float = 0
-    var size: Float = 1
-    var kind: Float = 0
-    var world: Float = 0
-    var selected: Float = 0
-    var padding: Float = 0
 }
 
 private let povShaderSource = #"""
@@ -1530,13 +816,10 @@ fragment float4 povFragment(VOut in [[stage_in]], constant Uniforms &u [[buffer(
 private final class POVRenderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
-    private let startTime = CACurrentMediaTime()
     private let camera: POVCamera
     private var lastFrameTime = CACurrentMediaTime()
     /// Everything the last drawn frame depended on, to skip redrawing an unchanged picture
     private var lastFrameState = Data()
-    var params = POVParams()
-    var objects = ObjectStore()
 
     init?(view: MTKView, camera: POVCamera) {
         self.camera = camera
@@ -1559,69 +842,20 @@ private final class POVRenderer: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        // The core walks the camera and works out everything the shader needs for this frame
         let now = CACurrentMediaTime()
-        // The cylindrical throat keeps a constant radius over a longer stretch
-        let flat = params.length * (params.shape == .cylindrical ? 0.2 : 0.05)
-        camera.profile = WormholeProfile(
-            shape: params.shape, sharpness: params.sharpness, throat: params.radius, flat: flat,
-            tunnel: WormholeProfile.tunnelAmount(length: params.length)
+        var uniforms = HZUniforms()
+        var gpuObjects = [HZGPUObject](repeating: HZGPUObject(), count: ObjectStore.maxObjects)
+        camera.renderInputs(
+            dt: min(now - lastFrameTime, 0.1),
+            width: Int(view.drawableSize.width), height: Int(view.drawableSize.height),
+            uniforms: &uniforms, objects: &gpuObjects
         )
-        camera.connected = params.reach >= 100
-        camera.setPit(objects.pit)
-        camera.step(dt: min(now - lastFrameTime, 0.1))
         lastFrameTime = now
 
-        let shapeIndex: Int32
-        switch params.shape {
-        case .hourglass: shapeIndex = 0
-        case .flaredFunnel: shapeIndex = 1
-        case .exponential: shapeIndex = 2
-        case .cylindrical: shapeIndex = 3
-        }
-        let er = camera.positionDir
-        let fwd = camera.forward
-        let pit = camera.pit
-        var uniforms = POVUniforms(
-            resX: Float(view.drawableSize.width),
-            resY: Float(max(view.drawableSize.height, 1)),
-            erX: Float(er.x), erY: Float(er.y), erZ: Float(er.z),
-            fwdX: Float(fwd.x), fwdY: Float(fwd.y), fwdZ: Float(fwd.z),
-            throat: Float(params.radius),
-            flat: Float(flat),
-            sharp: Float(params.sharpness),
-            shape: shapeIndex,
-            camPos: Float(camera.signedDistance),
-            time: Float(now - startTime),
-            fov: Float(POVCamera.fov),
-            objectCount: 0,
-            avatarDark: camera.avatarIsBlack ? 1 : 0,
-            connected: camera.connected ? 1 : 0,
-            pitDepth: Float(pit.depth),
-            pitSpread: Float(pit.spread),
-            pitK: Float(2 - pit.pointedness),
-            pitShade: Float(pit.shade),
-            drop: Float(pit.drop),
-            tunnel: Float(camera.profile.tunnel)
-        )
-
-        var gpuObjects = [POVGPUObject](repeating: POVGPUObject(), count: ObjectStore.maxObjects)
-        for (index, object) in objects.objects.prefix(ObjectStore.maxObjects).enumerated() {
-            gpuObjects[index] = POVGPUObject(
-                x: Float(object.position.x), y: Float(object.position.y), z: Float(object.position.z),
-                size: Float(object.size),
-                kind: object.kind.shaderCode,
-                world: object.inOtherWorld ? 1 : 0,
-                selected: object.id == objects.selectedID ? 1 : 0
-            )
-            uniforms.objectCount += 1
-        }
-
         // Ray tracing the whole view is heavy, so skip frames that would look exactly like the last
-        // one (camera, settings and objects unchanged). The shader does not use the time, so it is
-        // left out of the comparison.
-        uniforms.time = 0
-        let frameState = withUnsafeBytes(of: &uniforms) { Data($0) }
-            + gpuObjects.withUnsafeBytes { Data($0) }
+        // one (camera, settings and objects unchanged)
+        let frameState = withUnsafeBytes(of: &uniforms) { Data($0) } + gpuObjects.withUnsafeBytes { Data($0) }
         if frameState == lastFrameState { return }
 
         guard let drawable = view.currentDrawable,
@@ -1631,8 +865,8 @@ private final class POVRenderer: NSObject, MTKViewDelegate {
         lastFrameState = frameState
 
         encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<POVUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&gpuObjects, length: MemoryLayout<POVGPUObject>.stride * ObjectStore.maxObjects, index: 1)
+        encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HZUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&gpuObjects, length: MemoryLayout<HZGPUObject>.stride * ObjectStore.maxObjects, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         buffer.present(drawable)
@@ -1643,7 +877,6 @@ private final class POVRenderer: NSObject, MTKViewDelegate {
 private struct POVMetalView: NSViewRepresentable {
     var camera: POVCamera
     var objects: ObjectStore
-    var params: POVParams
 
     final class Coordinator {
         var renderer: POVRenderer?
@@ -1661,18 +894,13 @@ private struct POVMetalView: NSViewRepresentable {
         view.objects = objects
         camera.view = view
         if let renderer = POVRenderer(view: view, camera: camera) {
-            renderer.params = params
-            renderer.objects = objects
             context.coordinator.renderer = renderer
             view.delegate = renderer
         }
         return view
     }
 
-    func updateNSView(_ view: MTKView, context: Context) {
-        context.coordinator.renderer?.params = params
-        context.coordinator.renderer?.objects = objects
-    }
+    func updateNSView(_ view: MTKView, context: Context) {}
 }
 
 struct POVMinimapView: View {
@@ -1696,13 +924,7 @@ struct POVMinimapView: View {
     var body: some View {
         ZStack {
             // Mouse input is handled inside the Metal view (SwiftUI gestures cannot see the right button)
-            POVMetalView(camera: camera, objects: objects, params: POVParams(
-                radius: radius,
-                length: length,
-                sharpness: sharpness,
-                shape: wormholeShape,
-                reach: reach
-            ))
+            POVMetalView(camera: camera, objects: objects)
 
             // Move gizmo of the selected object. It follows the camera every frame, so it only runs
             // while something is selected.
@@ -1800,7 +1022,9 @@ struct POVMinimapView: View {
 }
 
 #Preview {
-    POVMinimapView(sharpness: 0.5, length: 10, radius: 1.5, wormholeShape: .hourglass, objects: ObjectStore(), camera: POVCamera())
+    let core = CoreHandle()
+    return POVMinimapView(sharpness: 0.5, length: 10, radius: 1.5, wormholeShape: .hourglass,
+                          objects: ObjectStore(core: core), camera: POVCamera(core: core, index: 0))
         .frame(width: 450, height: 195)
         .padding()
 }

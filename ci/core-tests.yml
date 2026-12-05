@@ -1,0 +1,20 @@
+name: Core tests
+
+# Builds the shared C++ core and runs its tests (they compare the core with numbers printed by the
+# original Swift app) on macOS and Linux.
+on:
+  push:
+  pull_request:
+
+jobs:
+  core:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S Core -B Core/build-ci -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build Core/build-ci --config Release -j 4
+      - run: ctest --test-dir Core/build-ci -C Release --output-on-failure

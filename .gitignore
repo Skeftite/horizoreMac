@@ -19,3 +19,6 @@ build/
 # Installers and exported apps (upload them to Supabase or GitHub Releases instead)
 *.pkg
 *.app
+
+# Local tools
+.tools/

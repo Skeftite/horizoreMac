@@ -3,6 +3,21 @@
 Versions are `major.minor.fix`: big update → first number, small or medium update → second number,
 bug fix → third number.
 
+## 2.0.0 — macOS app on the shared core
+
+### Changed
+- What Horizore does now lives in a shared C++ core (`Core/`), used by the Mac app and by the coming
+  Windows app, so both behave and look the same. The Mac app keeps its look, including the liquid glass
+  buttons.
+- Moved into the core: the throat profile of the four shapes, the pit in the ground at every Reach, the
+  object rule (an object only fits through if no wider than the tunnel), walking, orbiting, the
+  light-bending projection, picking, the move gizmo, `.whsf` files and the "unsaved changes" check, version
+  comparison and release notes → commits.
+- The core's results were checked against the 1.8.1 Swift code: 779 tests, including the exact shader
+  inputs for 24 wormhole settings, walking and objects.
+- Same bundle identifier and the same Supabase update system as 1.x: updating replaces the old app and
+  keeps its settings.
+
 ## 1.8.1
 
 ### Fixed

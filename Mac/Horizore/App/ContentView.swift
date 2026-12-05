@@ -9,6 +9,9 @@ enum WormholeShape: String, CaseIterable, Identifiable {
     case cylindrical = "Cylindrical"
 
     var id: String { rawValue }
+
+    /// The number the core uses for this shape (same order as `allCases`)
+    var index: Int32 { Int32(Self.allCases.firstIndex(of: self) ?? 0) }
 }
 
 enum WormholeViewMode: String, CaseIterable, Identifiable {
@@ -22,31 +25,11 @@ enum ShapeType: String, CaseIterable {
     case sphere, box, torus, pyramid
 }
 
-/// Tunnel wall radius at `u` (0 = the throat, 1 = where it meets the sheet). Sharpness is how
-/// abruptly the tube turns into the sheet: at 0 it widens gradually all the way (very smooth), at 1
-/// it stays a narrow tube and flares out only right at the sheet, meeting it at a corner (very sharp).
+/// Tunnel wall radius at `u` (0 = the throat, 1 = where it meets the sheet), from the shared core. Sharpness
+/// is how abruptly the tube turns into the sheet: 0 widens gradually all the way (very smooth), 1 stays a
+/// narrow tube and flares out only right at the sheet, meeting it at a corner (very sharp).
 func calculateWormholeRadius(u: Double, minR: Double, maxR: Double, sharpness: Double, shape: WormholeShape) -> Double {
-    let clampedU = min(max(u, 0.0), 1.0)
-    let s = min(max(sharpness, 0), 1)
-    switch shape {
-    case .hourglass:
-        return minR + (maxR - minR) * pow(clampedU, 2 + 10 * s)
-    case .flaredFunnel:
-        return minR + (maxR - minR) * pow(clampedU, 1.2 + 8 * s)
-    case .exponential:
-        let k = 1.5 + 8.0 * s
-        let denom = exp(k) - 1.0
-        let val = (exp(k * clampedU) - 1.0) / max(0.001, denom)
-        return minR + (maxR - minR) * val
-    case .cylindrical:
-        let flareStart = 0.3 + 0.62 * s
-        if clampedU < flareStart {
-            return minR
-        } else {
-            let rel = (clampedU - flareStart) / (1.0 - flareStart)
-            return minR + (maxR - minR) * pow(rel, 2)
-        }
-    }
+    hz_wall_radius(u, minR, maxR, sharpness, shape.index)
 }
 
 /// Where the observer (the robot) is on its way between the two worlds. Written by the POV
@@ -182,75 +165,192 @@ enum MinimapGridLayout {
     }
 }
 
-/// State shared between the window and the menu bar commands. The objects inside it (scene, cameras,
-/// observers, updates) publish their own changes; views observe the ones they show.
+/// State shared between the window and the menu bar commands. What the wormhole does (the tunnel, the
+/// pit, the objects, the cameras, the layout and the project files) is decided by the shared C++ core;
+/// this class holds it, keeps its settings in step and publishes them to the views.
 final class AppModel: ObservableObject {
-    @Published var wormholeShape: WormholeShape = .hourglass { didSet { scheduleSave() } }
+    /// The shared core. The scene and both cameras live inside it.
+    let core: CoreHandle
     let explorer = ExplorerState()
     /// Position of the observer of Minimap 2 (POV2)
     let secondExplorer = ExplorerState()
-    let scene = ObjectStore()
+    let scene: ObjectStore
     /// Camera of Minimap 1 (POV1)
-    let povCamera = POVCamera()
+    let povCamera: POVCamera
     /// Camera of Minimap 2 (POV2), independent of the first one; it starts in the other world
-    let secondCamera: POVCamera = {
-        let camera = POVCamera()
-        camera.homeInOtherWorld = true
-        camera.avatarIsBlack = true
-        camera.jump(toOtherWorld: true)
-        return camera
-    }()
+    let secondCamera: POVCamera
     /// The POV camera the pointer was last over: menus and the toolbar act on it
     @Published var activeCamera: POVCamera?
 
     /// What menus and the toolbar should steer
     var currentCamera: POVCamera { activeCamera ?? povCamera }
-    @Published var minimapLayout: MinimapLayout = .focus { didSet { scheduleSave() } }
+
+    // Wormhole settings (the sliders), here so the menu bar can change them too
+    @Published var wormholeShape: WormholeShape = .hourglass { didSet { settingChanged() } }
+    @Published var tunnelSharpness: Double = 0.5 { didSet { settingChanged() } }
+    @Published var tunnelLength: Double = 10 { didSet { settingChanged() } }
+    @Published var tunnelRadius: Double = 1.5 { didSet { settingChanged() } }
+    /// How far the tunnel has grown, 0...100. Up to `connectReach` the two closed peaks grow toward
+    /// each other (nothing can pass); there they meet as a narrow neck, which then widens until it
+    /// has the full Radius at 100, like the reference video.
+    @Published var tunnelReach: Double = 100 { didSet { settingChanged() } }
+    /// Colour of the space around the two sheets in the Preview
+    @Published var spaceColor = PreviewMinimapView.defaultSpaceColor { didSet { settingChanged() } }
+
+    // Layout of the three views
+    @Published var minimapLayout: MinimapLayout = .focus { didSet { settingChanged() } }
     /// Relative sizes of the three minimaps (normalised when used)
-    @Published var weights: [CGFloat] = AppModel.defaultWeights
+    @Published var weights: [CGFloat] = AppModel.defaultWeights { didSet { settingChanged() } }
+    /// "Main + side" mode: share of the width for the large minimap, and of the height for the upper small one
+    @Published var focusMainShare: CGFloat = AppModel.defaultMainShare { didSet { settingChanged() } }
+    @Published var focusSideSplit: CGFloat = AppModel.defaultSideSplit { didSet { settingChanged() } }
+    /// Which minimap is in which slot; changed by dragging a minimap onto another one
+    @Published var order: [MinimapID] = MinimapID.allCases
 
     static let defaultWeights: [CGFloat] = [0.4, 0.3, 0.3]
     static let defaultMainShare: CGFloat = 0.6
     static let defaultSideSplit: CGFloat = 0.5
-
-    /// "Main + side" mode: share of the width for the large minimap, and of the height for the upper small one
-    @Published var focusMainShare: CGFloat = AppModel.defaultMainShare
-    @Published var focusSideSplit: CGFloat = AppModel.defaultSideSplit
-
-    /// The default arrangement: Minimap 1 large on the left, the Preview and Minimap 2 stacked on the right
-    func resetArrangement() {
-        order = MinimapID.allCases
-        weights = Self.defaultWeights
-        focusMainShare = Self.defaultMainShare
-        focusSideSplit = Self.defaultSideSplit
-        minimapLayout = .focus
-    }
-
-    /// Which minimap is in which slot; changed by dragging a minimap onto another one
-    @Published var order: [MinimapID] = MinimapID.allCases
-
-    /// Swaps two minimaps. Each one keeps the size it had.
-    func swapMinimaps(_ first: MinimapID, _ second: MinimapID) {
-        guard first != second,
-              let a = order.firstIndex(of: first),
-              let b = order.firstIndex(of: second) else { return }
-        order.swapAt(a, b)
-        weights.swapAt(a, b)
-    }
 
     /// Looks for new versions on the update server (Supabase)
     let updates = UpdateChecker()
 
     /// The .whsf file that is open (shown in the window title, used by File ▸ Save), if any
     @Published var projectURL: URL?
-    /// The project's contents when it was last opened or saved (or when the app started), to know
-    /// whether quitting should ask to save. See `hasUnsavedChanges`.
-    var savedProjectSnapshot: Data?
 
     // Friendly extras: the help guide and short announcements
     @Published var showHelp = false
     @Published var toast: String?
     private var toastTask: Task<Void, Never>?
+    private var saveTask: Task<Void, Never>?
+    /// True while values are being copied from the core into the properties above (so they are not
+    /// pushed straight back)
+    private var pulling = false
+
+    init() {
+        let core = CoreHandle()
+        self.core = core
+        scene = ObjectStore(core: core)
+        povCamera = POVCamera(core: core, index: 0)
+        secondCamera = POVCamera(core: core, index: 1)
+
+        // Settings saved by the last run (SQLite, see SettingsDatabase)
+        let saved = SettingsDatabase.shared.load()
+        if let v = saved["shape"].flatMap(WormholeShape.init(rawValue:)) { wormholeShape = v }
+        if let v = saved["sharpness"].flatMap(Double.init) { tunnelSharpness = min(max(v, 0), 1) }
+        if let v = saved["length"].flatMap(Double.init) { tunnelLength = min(max(v, 0), 30) }
+        if let v = saved["radius"].flatMap(Double.init) { tunnelRadius = min(max(v, 0.5), 4) }
+        if let v = saved["reach"].flatMap(Double.init) { tunnelReach = min(max(v, 0), 100) }
+        if let v = saved["spaceColor"].flatMap(Self.color(hex:)) { spaceColor = v }
+        if let v = saved["minimapLayout"].flatMap(MinimapLayout.init(rawValue:)) { minimapLayout = v }
+        pushToCore()
+
+        // An update saves the settings before its installer replaces the app. (They are also saved
+        // when the app quits: see AppDelegate.applicationWillTerminate.)
+        updates.prepareForInstall = { [weak self] in self?.saveSettings() }
+
+        // Nothing has been changed yet
+        markProjectSaved()
+    }
+
+    // MARK: The core and the settings
+
+    /// A setting changed: tell the core, and save it half a second later
+    private func settingChanged() {
+        if !pulling { pushToCore() }
+        scheduleSave()
+    }
+
+    /// Gives the core every setting. It works out the tunnel, the pit and where everything is from them.
+    func pushToCore() {
+        let c = core.pointer
+        hz_set_shape(c, wormholeShape.index)
+        hz_set_double(c, Int32(HZ_SHARPNESS), tunnelSharpness)
+        hz_set_double(c, Int32(HZ_LENGTH), tunnelLength)
+        hz_set_double(c, Int32(HZ_RADIUS), tunnelRadius)
+        hz_set_double(c, Int32(HZ_REACH), tunnelReach)
+        hz_set_space_color(c, Self.hex(spaceColor))
+        hz_set_layout(c, Int32(MinimapLayout.allCases.firstIndex(of: minimapLayout) ?? 0))
+        hz_set_layout_weights(c, Double(weights[0]), Double(weights[1]), Double(weights[2]),
+                              Double(focusMainShare), Double(focusSideSplit))
+        scene.refresh()
+        povCamera.syncFromCore()
+        secondCamera.syncFromCore()
+    }
+
+    /// Copies the core's settings and layout into the properties the views use (after a preset, an
+    /// opened project, or a layout action)
+    func pullFromCore() {
+        let c = core.pointer
+        pulling = true
+        defer { pulling = false }
+        wormholeShape = WormholeShape.allCases[Int(hz_get_shape(c))]
+        tunnelSharpness = hz_get_double(c, Int32(HZ_SHARPNESS))
+        tunnelLength = hz_get_double(c, Int32(HZ_LENGTH))
+        tunnelRadius = hz_get_double(c, Int32(HZ_RADIUS))
+        tunnelReach = hz_get_double(c, Int32(HZ_REACH))
+        if let color = Self.color(hex: String(cString: hz_get_space_color(c))) { spaceColor = color }
+        minimapLayout = MinimapLayout.allCases[Int(hz_get_layout(c))]
+        order = (0..<3).map { MinimapID.allCases[Int(hz_layout_slot(c, Int32($0)))] }
+        weights = (0..<3).map { CGFloat(hz_layout_weight(c, Int32($0))) }
+        focusMainShare = CGFloat(hz_focus_main_share(c))
+        focusSideSplit = CGFloat(hz_focus_side_split(c))
+        scene.refresh()
+        povCamera.syncFromCore()
+        secondCamera.syncFromCore()
+    }
+
+    // MARK: Derived from the settings (worked out by the core)
+
+    /// Reach at which the two peaks meet and the worlds connect
+    static let connectReach = 50.0
+
+    var tunnelConnected: Bool { hz_tunnel_connected(core.pointer) != 0 }
+
+    /// How far the closed peaks have grown, 0...100 (100 = they meet). The minimaps take this as
+    /// their `reach`, so they are connected exactly when it is 100.
+    var peakReach: Double { hz_peak_reach(core.pointer) }
+
+    /// How far the connected throat has opened, 0 (just met) ... 1 (full Radius)
+    var tunnelOpening: Double { hz_tunnel_opening(core.pointer) }
+
+    /// Throat radius that is actually open: a narrow neck when the peaks first meet, growing to
+    /// the Radius setting at 100%. Before they meet the closed pits keep the full Radius.
+    var openRadius: Double { hz_open_radius(core.pointer) }
+
+    /// The pit in each world's ground and where the wormhole's centre is
+    var tunnelPit: TunnelPit { scene.pit }
+
+    func applyPreset(_ preset: WormholePreset) {
+        hz_apply_preset(core.pointer, Int32(preset.index))
+        pullFromCore()
+    }
+
+    // MARK: Layout of the three views
+
+    /// The default arrangement: Minimap 1 large on the left, the Preview and Minimap 2 stacked on the right
+    func resetArrangement() {
+        hz_reset_arrangement(core.pointer)
+        pullFromCore()
+    }
+
+    func resetOrder() {
+        resetArrangement()
+    }
+
+    /// Swaps two minimaps. Each one keeps the size it had.
+    func swapMinimaps(_ first: MinimapID, _ second: MinimapID) {
+        guard let a = MinimapID.allCases.firstIndex(of: first), let b = MinimapID.allCases.firstIndex(of: second) else { return }
+        hz_swap_views(core.pointer, Int32(a), Int32(b))
+        pullFromCore()
+    }
+
+    /// Makes one minimap the large one: moves it to the main slot and switches to "Main + side"
+    func enlargeMinimap(_ index: Int) {
+        hz_enlarge_view(core.pointer, Int32(index))
+        pullFromCore()
+    }
+
+    // MARK: Announcements
 
     @MainActor
     func showToast(_ text: String) {
@@ -262,45 +362,9 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func resetOrder() {
-        resetArrangement()
-    }
-
-    // Wormhole settings (the sliders), here so the menu bar can change them too
-    @Published var tunnelSharpness: Double = 0.5 { didSet { scheduleSave() } }
-    @Published var tunnelLength: Double = 10 { didSet { scheduleSave() } }
-    @Published var tunnelRadius: Double = 1.5 { didSet { scheduleSave() } }
-    /// How far the tunnel has grown, 0...100. Up to `connectReach` the two closed peaks grow toward
-    /// each other (nothing can pass); there they meet as a narrow neck, which then widens until it
-    /// has the full Radius at 100, like the reference video.
-    @Published var tunnelReach: Double = 100 { didSet { scheduleSave() } }
-
-    /// Colour of the space around the two sheets in the Preview
-    @Published var spaceColor = PreviewMinimapView.defaultSpaceColor { didSet { scheduleSave() } }
-
     // MARK: Auto-save
     // The settings are saved to a SQLite file (see SettingsDatabase) half a second after the last
     // change, so dragging a slider writes once, and once more when the app quits.
-
-    private var saveTask: Task<Void, Never>?
-
-    init() {
-        let saved = SettingsDatabase.shared.load()
-        if let v = saved["shape"].flatMap(WormholeShape.init(rawValue:)) { wormholeShape = v }
-        if let v = saved["sharpness"].flatMap(Double.init) { tunnelSharpness = min(max(v, 0), 1) }
-        if let v = saved["length"].flatMap(Double.init) { tunnelLength = min(max(v, 0), 30) }
-        if let v = saved["radius"].flatMap(Double.init) { tunnelRadius = min(max(v, 0.5), 4) }
-        if let v = saved["reach"].flatMap(Double.init) { tunnelReach = min(max(v, 0), 100) }
-        if let v = saved["spaceColor"].flatMap(Self.color(hex:)) { spaceColor = v }
-        if let v = saved["minimapLayout"].flatMap(MinimapLayout.init(rawValue:)) { minimapLayout = v }
-
-        // An update saves the settings before its installer replaces the app. (They are also saved
-        // when the app quits: see AppDelegate.applicationWillTerminate.)
-        updates.prepareForInstall = { [weak self] in self?.saveSettings() }
-
-        // Nothing has been changed yet
-        markProjectSaved()
-    }
 
     private func scheduleSave() {
         saveTask?.cancel()
@@ -340,82 +404,9 @@ final class AppModel: ObservableObject {
                      green: Double((value >> 8) & 0xFF) / 255,
                      blue: Double(value & 0xFF) / 255)
     }
-
-    /// Reach at which the two peaks meet and the worlds connect
-    static let connectReach = 50.0
-
-    var tunnelConnected: Bool { tunnelReach >= Self.connectReach }
-
-    /// How far the closed peaks have grown, 0...100 (100 = they meet). The minimaps take this as
-    /// their `reach`, so they are connected exactly when it is 100.
-    var peakReach: Double { min(max(tunnelReach, 0) / Self.connectReach * 100, 100) }
-
-    /// How far the connected throat has opened, 0 (just met) ... 1 (full Radius)
-    var tunnelOpening: Double {
-        guard tunnelConnected else { return 0 }
-        return min((tunnelReach - Self.connectReach) / (100 - Self.connectReach), 1)
-    }
-
-    /// Throat radius that is actually open: a narrow neck when the peaks first meet, growing to
-    /// the Radius setting at 100%. Before they meet the closed pits keep the full Radius.
-    var openRadius: Double {
-        tunnelConnected ? tunnelRadius * (0.15 + 0.85 * tunnelOpening) : tunnelRadius
-    }
-
-    /// The pit in each world's ground and where the wormhole's centre is. While the peaks grow the
-    /// pit deepens from a soft puddle into a pointed funnel, with the centre at its tip. When they
-    /// meet, the opening appears in the pit and quickly floats up to eye level as it widens, while
-    /// the pit fills back in. Like the reference video, the open ball never touches the ground: a
-    /// ball sunk in the ground (or seen from above) shows the other world's floor, our own sky bent
-    /// around under it and the grass beside it smeared into swirls.
-    var tunnelPit: TunnelPit {
-        let fullDepth = tunnelRadius * 2.4
-        let groundBelowCenter = -ObjectStore.floorLevel
-        // Same width as the mouth in the Preview: wide when smooth, narrow when sharp
-        var pit = TunnelPit(spread: tunnelRadius * (1.5 + 2 * (1 - tunnelSharpness)))
-        if tunnelConnected {
-            let o = tunnelOpening
-            let eased = o * o * (3 - 2 * o)
-            pit.depth = fullDepth * (1 - eased)
-            pit.pointedness = 1
-            pit.shade = 0.35 * (1 - eased)
-            // Lowest the centre may sit: the ball (with the bent light around it, about twice the
-            // open radius) must clear the pit's funnel walls, which slope at about depth / spread
-            let slope = pit.depth / pit.spread
-            let clearance = 2 * openRadius * (1 + slope * slope).squareRoot()
-            let lowest = max(groundBelowCenter + pit.depth - clearance, 0)
-            // At eye level by 40% of the opening, so most of the range looks like the video
-            let r = min(o / 0.4, 1)
-            pit.drop = lowest * (1 - r * r * (3 - 2 * r))
-        } else {
-            let grown = peakReach / 100
-            pit.depth = fullDepth * (0.03 + 0.97 * grown)
-            pit.pointedness = grown
-            pit.shade = 0.35 * (0.4 + 0.6 * grown)
-            pit.drop = groundBelowCenter + pit.depth
-        }
-        return pit
-    }
-
-    func applyPreset(_ preset: WormholePreset) {
-        wormholeShape = preset.shape
-        tunnelSharpness = preset.sharpness
-        tunnelLength = preset.length
-        tunnelRadius = preset.radius
-    }
-
-    /// Makes one minimap the large one: moves it to the main slot and switches to "Main + side"
-    func enlargeMinimap(_ index: Int) {
-        let id = MinimapID.allCases[index]
-        if let from = order.firstIndex(of: id), from != 0 {
-            order.swapAt(from, 0)
-            weights.swapAt(from, 0)
-        }
-        minimapLayout = .focus
-        focusMainShare = 0.75
-    }
 }
 
+/// The ready-made wormholes in the Presets menu. What each one sets is in the core (same order).
 enum WormholePreset: String, CaseIterable, Identifiable {
     case standard = "Standard"
     case narrowLong = "Narrow and long"
@@ -424,40 +415,8 @@ enum WormholePreset: String, CaseIterable, Identifiable {
 
     var id: String { rawValue }
 
-    var shape: WormholeShape {
-        switch self {
-        case .standard, .wideShort: return .hourglass
-        case .narrowLong: return .cylindrical
-        case .sharpFunnel: return .flaredFunnel
-        }
-    }
-
-    var sharpness: Double {
-        switch self {
-        case .standard: return 0.5
-        case .narrowLong: return 0.3
-        case .wideShort: return 0.7
-        case .sharpFunnel: return 1.0
-        }
-    }
-
-    var length: Double {
-        switch self {
-        case .standard: return 10
-        case .narrowLong: return 26
-        case .wideShort: return 5
-        case .sharpFunnel: return 12
-        }
-    }
-
-    var radius: Double {
-        switch self {
-        case .standard: return 1.5
-        case .narrowLong: return 0.7
-        case .wideShort: return 3.2
-        case .sharpFunnel: return 1.8
-        }
-    }
+    /// The number the core uses for this preset
+    var index: Int { Self.allCases.firstIndex(of: self) ?? 0 }
 }
 
 struct TunnelContentView: View {
@@ -659,9 +618,6 @@ struct TunnelContentView: View {
         }
         .overlay(alignment: .bottom) { toastView }
         .onAppear {
-            scene.throat = openRadius
-            scene.connected = model.tunnelConnected
-            scene.pit = model.tunnelPit
             if !hasSeenWelcome {
                 hasSeenWelcome = true
                 model.showHelp = true
@@ -674,10 +630,7 @@ struct TunnelContentView: View {
         .onChange(of: secondCamera.crossings) { _ in
             model.showToast("Minimap 2: you travelled through the wormhole into world \(secondCamera.inOtherWorld ? "B" : "A")")
         }
-        .onChange(of: openRadius) { _ in scene.throat = openRadius }
-        .onChange(of: model.tunnelPit) { _ in scene.pit = model.tunnelPit }
         .onChange(of: model.tunnelConnected) { _ in
-            scene.connected = model.tunnelConnected
             model.showToast(model.tunnelConnected
                 ? "The tunnel reached the other world: A and B are connected"
                 : "The tunnel no longer reaches: A and B are cut off")

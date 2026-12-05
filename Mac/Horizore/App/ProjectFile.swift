@@ -8,98 +8,35 @@ extension UTType {
     static let horizoreProject = UTType(exportedAs: "io.github.skeftite.horizore.project", conformingTo: .json)
 }
 
-/// A saved Horizore project (.whsf): the wormhole settings, the Preview's colour, the layout and the
-/// objects in both worlds, as readable JSON.
-struct HorizoreProject: Codable {
-    struct Object: Codable {
-        var kind: String
-        var name: String
-        var inOtherWorld: Bool
-        var position: [Double]
-        var size: Double
-    }
-
-    var format = 1
-    var appVersion: String
-    var savedAt: Date
-    var shape: String
-    var sharpness: Double
-    var length: Double
-    var radius: Double
-    var reach: Double
-    var spaceColor: String
-    var minimapLayout: String
-    var objects: [Object]
-
+/// A Horizore project file (.whsf): the wormhole settings, the Preview's colour, the layout and the
+/// objects in both worlds, as readable JSON. The shared core reads and writes the format
+/// (Core/src/project.cpp), so a file opens the same on macOS and on Windows.
+enum HorizoreProject {
     static let fileExtension = "whsf"
-    /// The newest file format this version can read
-    static let currentFormat = 1
+}
 
-    enum OpenError: LocalizedError {
-        case newerFormat(appVersion: String)
-
-        var errorDescription: String? {
-            switch self {
-            case .newerFormat(let version):
-                return "This project was saved by a newer Horizore (\(version)). Update Horizore to open it."
-            }
-        }
-    }
+struct ProjectError: LocalizedError {
+    let errorDescription: String?
 }
 
 extension AppModel {
-    /// The current state as a project file
-    var project: HorizoreProject {
-        HorizoreProject(
-            appVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?",
-            savedAt: Date(),
-            shape: wormholeShape.rawValue,
-            sharpness: tunnelSharpness,
-            length: tunnelLength,
-            radius: tunnelRadius,
-            reach: tunnelReach,
-            spaceColor: Self.hex(spaceColor),
-            minimapLayout: minimapLayout.rawValue,
-            objects: scene.objects.map {
-                HorizoreProject.Object(
-                    kind: $0.kind.rawValue,
-                    name: $0.name,
-                    inOtherWorld: $0.inOtherWorld,
-                    position: [$0.position.x, $0.position.y, $0.position.z],
-                    size: $0.size
-                )
-            }
-        )
-    }
-
-    /// What a project file would contain right now, without the save date and app version, so two
-    /// snapshots are equal exactly when the project's contents are the same
-    private func projectSnapshot() -> Data? {
-        var contents = project
-        contents.savedAt = Date(timeIntervalSince1970: 0)
-        contents.appVersion = ""
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return try? encoder.encode(contents)
-    }
-
     /// Whether the wormhole settings, colour, layout or objects changed since the project was last
     /// opened or saved (or since the app started). Moving the cameras doesn't count.
     var hasUnsavedChanges: Bool {
-        projectSnapshot() != savedProjectSnapshot
+        hz_project_has_unsaved_changes(core.pointer) != 0
     }
 
     /// Remembers the current contents as saved
     func markProjectSaved() {
-        savedProjectSnapshot = projectSnapshot()
+        hz_project_mark_saved(core.pointer)
     }
 
-    /// The project as pretty-printed JSON
-    private func projectData() throws -> Data {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        encoder.dateEncodingStrategy = .iso8601
-        return try encoder.encode(project)
+    /// The project as pretty-printed JSON, written by the core
+    private func projectData() -> Data {
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
+        let savedAt = ISO8601DateFormatter().string(from: Date())
+        let text = coreText { buffer, size in hz_project_to_json(core.pointer, version, savedAt, buffer, size) }
+        return Data(text.utf8)
     }
 
     /// Writes the project to a file and makes it the open project
@@ -166,50 +103,22 @@ extension AppModel {
         Self.report { try openProject(at: file) }
     }
 
-    /// Loads a .whsf file: the wormhole settings, colour, layout and objects replace the current ones
+    /// Loads a .whsf file: the wormhole settings, colour, layout and objects replace the current ones.
+    /// The core checks the file (a newer format, wrong types, out-of-range values) and says what is
+    /// wrong in words; nothing changes if it can't be read.
     func openProject(at file: URL) throws {
         let scoped = file.startAccessingSecurityScopedResource()
         defer { if scoped { file.stopAccessingSecurityScopedResource() } }
-        let data = try Data(contentsOf: file)
-        // Read the format number on its own first: a file from a newer Horizore may not fit this
-        // version's structure, and deserves a clear message instead of a decoding error
-        struct FormatProbe: Decodable {
-            var format: Int?
-            var appVersion: String?
+        let text = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        var message = [CChar](repeating: 0, count: 512)
+        guard hz_project_from_json(core.pointer, text, &message, Int32(message.count)) != 0 else {
+            throw ProjectError(errorDescription: String(cString: message))
         }
-        if let probe = try? JSONDecoder().decode(FormatProbe.self, from: data),
-           let format = probe.format, format > HorizoreProject.currentFormat {
-            throw HorizoreProject.OpenError.newerFormat(appVersion: probe.appVersion ?? "a newer version")
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let loaded = try decoder.decode(HorizoreProject.self, from: data)
-        apply(loaded)
+        pullFromCore()
         projectURL = file
         markProjectSaved()
         NSDocumentController.shared.noteNewRecentDocumentURL(file)
         showToast("Opened \(file.deletingPathExtension().lastPathComponent)")
-    }
-
-    /// Puts a loaded project's values in place, keeping each within the range its control allows
-    private func apply(_ project: HorizoreProject) {
-        if let shape = WormholeShape(rawValue: project.shape) { wormholeShape = shape }
-        tunnelSharpness = min(max(project.sharpness, 0), 1)
-        tunnelLength = min(max(project.length, 0), 30)
-        tunnelRadius = min(max(project.radius, 0.5), 4)
-        tunnelReach = min(max(project.reach, 0), 100)
-        if let color = Self.color(hex: project.spaceColor) { spaceColor = color }
-        if let layout = MinimapLayout(rawValue: project.minimapLayout) { minimapLayout = layout }
-        scene.load(project.objects.prefix(ObjectStore.maxObjects).compactMap { saved in
-            guard let kind = ObjectKind(rawValue: saved.kind), saved.position.count == 3 else { return nil }
-            return SceneObject(
-                kind: kind,
-                name: saved.name,
-                inOtherWorld: saved.inOtherWorld,
-                position: SIMD3(saved.position[0], saved.position[1], saved.position[2]),
-                size: min(max(saved.size, 0.3), 2.5)
-            )
-        })
     }
 
     /// Runs a file operation and shows any error in an alert
