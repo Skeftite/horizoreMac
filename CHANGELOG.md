@@ -4,6 +4,23 @@ Versions are `major.minor.fix`: big update → first number, small or medium upd
 bug fix → third number. Earlier versions (1.x) are in the [HorizoreMac](https://github.com/Skeftite/horizoreMac)
 history.
 
+## 2.1.1 — Windows: system light/dark mode, new controls, Settings, icon
+
+### Added
+- The Windows app follows the Windows light or dark setting (title bar, menus, panel, views' title strips,
+  status bar), and switches live when the system setting or accent colour changes. Settings ▸ Appearance can
+  also keep it light or dark.
+- New rounded buttons and a new slider with a round thumb, drawn in the theme colours with the system accent
+  colour and hover / pressed / focus states.
+- Settings window (File ▸ Settings…, Ctrl+, or the Settings button in the panel) with General, Appearance,
+  Updates & Version and Source Code, like the Mac app.
+- Update notification: when Horizore opens and every 30 minutes (switch off in Settings ▸ General) it reads the
+  Supabase `releases_windows` table, and if a newer version is published it tells you once and keeps a note in
+  the status bar; Download opens the right file for this PC (x64 or arm64). Settings ▸ Updates & Version has
+  Check Now.
+- The program icon (the same artwork as the Mac app) on the .exe, the taskbar and the windows.
+- Windows ARM64 builds keep coming from the same source (CI matrix of x64 and arm64).
+
 ## 2.0.1 — Mac: move gizmo no longer lags
 
 ### Fixed
