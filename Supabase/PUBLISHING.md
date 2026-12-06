@@ -79,3 +79,37 @@ next to the installer, then follow the installer. Horizore then opens with all i
 
 Settings are stored per bundle identifier (`PRODUCT_BUNDLE_IDENTIFIER`). As long as it doesn't change
 between versions, every update keeps the settings. Changing it would start the app with fresh settings.
+
+## Windows releases (live updates for Horizore for Windows)
+
+The Windows app reads its own table, `releases_windows`, so a Mac installer is never offered to a PC and the
+other way round. Create it once: **SQL Editor ▸ New query**, paste [`releases_windows.sql`](releases_windows.sql)
+and **Run**. It is safe to run more than once. Like `releases`, it is read-only for the app (public anon key),
+only published rows are visible, and Realtime tells running copies the moment a row is published.
+
+Add a Windows release the same way as a Mac one (**Table Editor ▸ releases_windows ▸ Insert row**):
+
+| Column | What to type | Example |
+|---|---|---|
+| `version` | the new version | `2.0.1` |
+| `notes` | the commits, one per line (English) | `Fix the POV views being black` |
+| `download_url` | public link to the installer or `.exe` | `https://github.com/Skeftite/HorizoreWindows/releases/download/v2.0.1/Horizore-2.0.1.msi` |
+| `min_os` | oldest Windows build, or empty | `10.0.19041` |
+| `published` | `false` until the link downloads, then `true` | `false` |
+
+The Windows app does not read this table yet (updates are the next Windows milestone); the table can be created
+and filled in advance.
+
+## Publishing from the command line
+
+`publish-release.sh` does steps 5 and 6 above (add the row, check the link, publish) for both tables:
+
+```sh
+./publish-release.sh mac     2.0.1 notes.txt https://…/Horizore-2.0.1.pkg 12.0
+./publish-release.sh windows 2.0.1 notes.txt https://…/Horizore-2.0.1.exe 10.0.19041
+```
+
+`notes.txt` holds the commits, one per line. Add `--draft` to save the row unpublished, and run it again without
+`--draft` to publish (the row is updated, not duplicated). The script needs the project's `service_role` key,
+read from `$SUPABASE_SERVICE_KEY` or the macOS Keychain item `horizore-supabase-service-role`; it is never stored
+in the repo. Keep the key secret: it can change anything in the project.

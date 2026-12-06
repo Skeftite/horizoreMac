@@ -11,9 +11,13 @@ history.
   drawn inside the Metal view's own render loop, in the same frame and with the same camera state as the
   picture, instead of by a separate SwiftUI canvas.
 
-## Unreleased — Windows app
+## 2.0.1 — Windows app (first Windows release)
 
 ### Added
+- Native Windows on ARM (arm64) build, with exactly the same features as the Intel/AMD (x64) build: same source,
+  built by a CI matrix of x64 and arm64 (`Windows/ci/windows.yml`). The ARM64 build is compiled but, because the
+  build machine is x64, not run there.
+- `Supabase/publish-release.sh`: adds a release row to Supabase and publishes it after checking the download link.
 - `Windows/`: the Windows app on the shared core. Win32 window with the three views (POV1, Preview, POV2), a
   panel with the wormhole settings, objects and camera commands, menus and shortcuts, `.whsf` Open/Save with the
   unsaved-changes prompt, draggable dividers and swapping views.
