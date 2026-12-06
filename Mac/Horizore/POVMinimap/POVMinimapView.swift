@@ -28,6 +28,60 @@ enum POVKey {
     }
 }
 
+/// Move gizmo (three arrows) of the selected object, drawn on top of the Metal view. The renderer
+/// updates it inside the same draw call that renders the picture, so the arrows never lag behind
+/// the camera.
+private final class POVGizmoView: NSView {
+    var segments: [(axis: GizmoAxis, from: CGPoint, to: CGPoint)] = [] {
+        didSet {
+            guard !segments.isEmpty || !oldValue.isEmpty else { return }
+            needsDisplay = true
+            displayIfNeeded()
+        }
+    }
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let origin = segments.first?.from else { return }
+        for segment in segments {
+            let color = NSColor(segment.axis.color)
+            color.setStroke()
+            color.setFill()
+
+            let shaft = NSBezierPath()
+            shaft.lineWidth = 2.5
+            shaft.move(to: segment.from)
+            shaft.line(to: segment.to)
+            shaft.stroke()
+
+            // Arrow head
+            let dx = segment.to.x - segment.from.x
+            let dy = segment.to.y - segment.from.y
+            let length = max(hypot(dx, dy), 1)
+            let ux = dx / length, uy = dy / length
+            let head: CGFloat = 11
+            let arrow = NSBezierPath()
+            arrow.move(to: CGPoint(x: segment.to.x + ux * head * 0.6, y: segment.to.y + uy * head * 0.6))
+            arrow.line(to: CGPoint(x: segment.to.x - ux * head * 0.4 - uy * head * 0.45, y: segment.to.y - uy * head * 0.4 + ux * head * 0.45))
+            arrow.line(to: CGPoint(x: segment.to.x - ux * head * 0.4 + uy * head * 0.45, y: segment.to.y - uy * head * 0.4 - ux * head * 0.45))
+            arrow.close()
+            arrow.fill()
+
+            let text = NSAttributedString(string: segment.axis.label, attributes: [
+                .font: NSFont.systemFont(ofSize: 9, weight: .bold),
+                .foregroundColor: color
+            ])
+            let textSize = text.size()
+            text.draw(at: CGPoint(x: segment.to.x + ux * 20 - textSize.width / 2,
+                                  y: segment.to.y + uy * 20 - textSize.height / 2))
+        }
+        NSColor.white.setFill()
+        NSBezierPath(ovalIn: CGRect(x: origin.x - 3, y: origin.y - 3, width: 6, height: 6)).fill()
+    }
+}
+
 /// MTKView that reports W/A/S/D presses and mouse drags to the camera, and drives the object gizmo.
 private final class POVKeyView: MTKView {
     var camera: POVCamera?
@@ -817,6 +871,8 @@ private final class POVRenderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let camera: POVCamera
+    var objects: ObjectStore?
+    var gizmoView: POVGizmoView?
     private var lastFrameTime = CACurrentMediaTime()
     /// Everything the last drawn frame depended on, to skip redrawing an unchanged picture
     private var lastFrameState = Data()
@@ -864,6 +920,13 @@ private final class POVRenderer: NSObject, MTKViewDelegate {
               let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return }
         lastFrameState = frameState
 
+        // The arrows use the same camera state as this frame's picture
+        if let object = objects?.selected {
+            gizmoView?.segments = camera.gizmoSegments(for: object, size: view.bounds.size)
+        } else {
+            gizmoView?.segments = []
+        }
+
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<HZUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&gpuObjects, length: MemoryLayout<HZGPUObject>.stride * ObjectStore.maxObjects, index: 1)
@@ -893,7 +956,12 @@ private struct POVMetalView: NSViewRepresentable {
         view.camera = camera
         view.objects = objects
         camera.view = view
+        let gizmoView = POVGizmoView(frame: view.bounds)
+        gizmoView.autoresizingMask = [.width, .height]
+        view.addSubview(gizmoView)
         if let renderer = POVRenderer(view: view, camera: camera) {
+            renderer.objects = objects
+            renderer.gizmoView = gizmoView
             context.coordinator.renderer = renderer
             view.delegate = renderer
         }
@@ -926,14 +994,8 @@ struct POVMinimapView: View {
             // Mouse input is handled inside the Metal view (SwiftUI gestures cannot see the right button)
             POVMetalView(camera: camera, objects: objects)
 
-            // Move gizmo of the selected object. It follows the camera every frame, so it only runs
-            // while something is selected.
-            if objects.selectedID != nil {
-                TimelineView(.animation) { _ in
-                    Canvas { ctx, size in drawGizmo(&ctx, size) }
-                }
-                .allowsHitTesting(false)
-            }
+            // The move gizmo of the selected object is drawn by the Metal view's own render loop
+            // (POVGizmoView), so it stays in step with the picture
 
             VStack {
                 HStack {
@@ -984,40 +1046,6 @@ struct POVMinimapView: View {
 
     private var hint: String {
         "Left-drag orbit · Right-drag look · WASD move · Q/E down/up · click an object, drag its arrows"
-    }
-
-    /// Three arrows from the selected object, like Blender's move gizmo
-    private func drawGizmo(_ ctx: inout GraphicsContext, _ size: CGSize) {
-        guard let object = objects.selected else { return }
-        let segments = camera.gizmoSegments(for: object, size: size)
-        guard let origin = segments.first?.from else { return }
-
-        for segment in segments {
-            let color = segment.axis.color
-            var shaft = Path()
-            shaft.move(to: segment.from)
-            shaft.addLine(to: segment.to)
-            ctx.stroke(shaft, with: .color(color), lineWidth: 2.5)
-
-            // Arrow head
-            let dx = segment.to.x - segment.from.x
-            let dy = segment.to.y - segment.from.y
-            let length = max(hypot(dx, dy), 1)
-            let ux = dx / length, uy = dy / length
-            let head: CGFloat = 11
-            var arrow = Path()
-            arrow.move(to: CGPoint(x: segment.to.x + ux * head * 0.6, y: segment.to.y + uy * head * 0.6))
-            arrow.addLine(to: CGPoint(x: segment.to.x - ux * head * 0.4 - uy * head * 0.45, y: segment.to.y - uy * head * 0.4 + ux * head * 0.45))
-            arrow.addLine(to: CGPoint(x: segment.to.x - ux * head * 0.4 + uy * head * 0.45, y: segment.to.y - uy * head * 0.4 - ux * head * 0.45))
-            arrow.closeSubpath()
-            ctx.fill(arrow, with: .color(color))
-
-            ctx.draw(
-                Text(segment.axis.label).font(.system(size: 9, weight: .bold)).foregroundColor(color),
-                at: CGPoint(x: segment.to.x + ux * 20, y: segment.to.y + uy * 20)
-            )
-        }
-        ctx.fill(Path(ellipseIn: CGRect(x: origin.x - 3, y: origin.y - 3, width: 6, height: 6)), with: .color(.white))
     }
 }
 
