@@ -4,6 +4,25 @@ Versions are `major.minor.fix`: big update → first number, small or medium upd
 bug fix → third number. Earlier versions (1.x) are in the [HorizoreMac](https://github.com/Skeftite/horizoreMac)
 history.
 
+## 2.1.3 — Windows: objects no longer jump when they go through the wormhole
+
+### Fixed
+- An object that goes into the mouth no longer jumps out of the other mouth: it now comes out at the mirror image of where it was, so a part of it can still be inside the mouth while the rest is already outside.
+- The part of an object that is inside the mouth is now drawn on the other side (before, the shader could not reach it, so it looked bitten off along the rim of the hole).
+
+## 2.0.2 — Mac: objects no longer jump when they go through the wormhole
+
+### Fixed
+- An object that goes into the mouth no longer jumps out of the other mouth: it now comes out at the mirror image of where it was, so a part of it can still be inside the mouth while the rest is already outside.
+- The part of an object that is inside the mouth is now drawn on the other side (before it looked bitten off along the rim of the hole).
+
+## 2.1.2 — Windows: the .exe is built and published by GitHub Actions
+
+### Changed
+- GitHub Actions builds `Horizore-<version>.exe` (x64) and `Horizore-<version>-arm64.exe`; the version is read from `Windows/CMakeLists.txt`.
+- After a push to `main`, the x64 `.exe` is uploaded to the Supabase `releases` bucket and added to `releases_windows` as published, so running copies are offered the update.
+- `Windows/Supabase/supabase_config.h`: the connection to the update server (public key only).
+
 ## 2.1.1 — Windows: system light/dark mode, new controls, Settings, icon
 
 ### Added

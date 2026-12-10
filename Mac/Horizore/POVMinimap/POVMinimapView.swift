@@ -650,6 +650,53 @@ float3 envWorld(float3 o, float3 d, bool otherWorld, float tObjMin, constant Uni
     return scene;
 }
 
+// The part of an object that is inside the throat's sphere (|x - centre| < b) belongs to no ray of its own
+// world: the path never gets closer to the centre than b. It comes out of the other mouth instead,
+// mirrored through the sphere (r -> 2b - r), the same map the object rule uses when something goes
+// through, so the two parts join at the mouth. `q` is a point of the path (centred on the wormhole, in
+// the world the path is in); it is inside such a part if its mirror image is inside an object of
+// `ghostWorld`. Returns that object's index (or -1) and its surface normal carried over to the path's space.
+int ghostAt(float3 q, bool ghostWorld, constant Uniforms &u, constant GPUObject *objs, thread float3 &normal) {
+    float r = length(q);
+    if (r <= u.throat || r >= 2.0 * u.throat) return -1;
+    float3 radial = q / r;
+    float rho = 2.0 * u.throat - r;                                 // radius of the mirror image
+    float3 w = radial * rho - float3(0.0, u.drop, 0.0);            // ... in world coordinates
+    for (int i = 0; i < u.objectCount; i++) {
+        if ((objs[i].info.y > 0.5) != ghostWorld) continue;
+        float3 c = objs[i].posSize.xyz;
+        float s = objs[i].posSize.w;
+        int kind = int(objs[i].info.x + 0.5);
+        float3 m = w - c;
+        float3 n;
+        bool inside;
+        if (kind == 0) {
+            float3 a = fabs(m);
+            inside = max(a.x, max(a.y, a.z)) <= s;
+            // The face the point is closest to leaving through
+            n = (a.x >= a.y && a.x >= a.z) ? float3(m.x >= 0.0 ? 1.0 : -1.0, 0.0, 0.0)
+              : (a.y >= a.z ? float3(0.0, m.y >= 0.0 ? 1.0 : -1.0, 0.0) : float3(0.0, 0.0, m.z >= 0.0 ? 1.0 : -1.0));
+        } else if (kind == 1) {
+            inside = length(m) <= s;
+            n = normalize(m + float3(1e-5, 0.0, 0.0));
+        } else {
+            float cr = s * 0.7;
+            float2 xz = m.xz;
+            inside = fabs(m.y) <= s && dot(xz, xz) <= cr * cr;
+            n = (cr - length(xz) < s - fabs(m.y)) ? normalize(float3(xz.x + 1e-5, 0.0, xz.y))
+                                                  : float3(0.0, m.y >= 0.0 ? 1.0 : -1.0, 0.0);
+        }
+        if (!inside) continue;
+        // The mirror turns the radial direction around and stretches the sideways ones by r / rho, so
+        // normals (which transform the other way round) flip radially and shrink sideways
+        float nr = dot(n, radial);
+        float3 mapped = -nr * radial + (n - nr * radial) * (rho / r);
+        normal = normalize(mapped + float3(1e-6, 0.0, 0.0));
+        return i;
+    }
+    return -1;
+}
+
 // MARK: Ray tracing
 
 // Integrates the null geodesic in (l, psi). The ray starts at the camera with angle alpha from the
@@ -731,6 +778,25 @@ void traceRay(float3 d, float3 er, constant Uniforms &u, constant GPUObject *obj
                     winding = psi;
                     farSide = l < 0.0;
                     return;
+                }
+                // Near the mouth, the part of an object of the other world that has gone into its own
+                // mouth shows up here, mirrored (see ghostAt)
+                if (u.objectCount > 0 && r2 < 2.0 * u.throat) {
+                    float3 q0 = p0 + float3(0.0, u.drop, 0.0);
+                    float3 q1 = p1 + float3(0.0, u.drop, 0.0);
+                    float3 mid = normalize(q0 + q1 + float3(1e-6, 0.0, 0.0)) * (0.5 * (r + r2));
+                    float3 ghostNormal = float3(0.0);
+                    int ghost = ghostAt(mid, !otherWorld, u, objs, ghostNormal);
+                    if (ghost < 0) ghost = ghostAt(q1, !otherWorld, u, objs, ghostNormal);
+                    if (ghost >= 0) {
+                        hitObj = ghost;
+                        hitNormal = dot(ghostNormal, sd) > 0.0 ? -ghostNormal : ghostNormal;
+                        hitDir = sd;
+                        trapped = false;
+                        winding = psi;
+                        farSide = l < 0.0;
+                        return;
+                    }
                 }
             }
             if (p1.y < GROUND - pitDepth(p1.xz, u)) belowFloor = true;

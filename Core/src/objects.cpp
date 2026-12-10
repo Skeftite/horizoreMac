@@ -202,9 +202,12 @@ bool ObjectStore::place(SceneObject& o, Vec3 target) {
         eventCount += 1;
         lastEvent = o.name + " bounced back: the tunnel does not reach world " + (o.inOtherWorld ? "A" : "B") + " yet";
     } else if (r < throat) {
-        // Inside the mouth: it goes through and comes out of the other world's mouth with its whole
-        // body clear of it, so a small drag back does not send it straight through again
-        p = center + direction * std::max(2 * throat - r, throat + extent);
+        // Inside the mouth: it goes through and comes out of the other world's mouth at the mirror image
+        // of where it was (r -> 2 throat - r), so it does not jump: the part of the body that is still
+        // inside the mouth is shown on the other side (see ghostAt in the POV shader). It is now outside
+        // the mouth (2 throat - r > throat), and a drag that continues goes on outward, because the drag
+        // direction is mirrored when an object crosses (see continueGizmoDrag)
+        p = center + direction * (2 * throat - r);
         lastCrossDirection = direction;
         o.inOtherWorld = !o.inOtherWorld;
         crossed = true;

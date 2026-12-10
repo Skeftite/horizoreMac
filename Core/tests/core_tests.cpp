@@ -134,10 +134,13 @@ static void testObjects() {
         double x;
         int events;
     };
-    // Swift: Radius 0.5 (tunnel 1.0 wide), pushed 40 steps of 0.1 toward the centre from x = 3
+    // Radius 0.5 (tunnel 1.0 wide), pushed 40 steps of 0.1 toward the centre from x = 3. The rows that do
+    // not cross are the 1.8.1 Swift numbers. The small cube crosses at x = 0.4 and comes out at the mirror
+    // image (x = 0.6, no jump), then keeps going outward: 0.6 + 14 * 0.1 = 2.0 (the 1.8.1 code pushed it
+    // clear of the mouth instead, which made it jump)
     const Row rows[] = {
         {1.0, ObjectKind::Cube, 0, false, 1.5, 1},
-        {0.3, ObjectKind::Cube, 4, false, 0.5, 4},
+        {0.3, ObjectKind::Cube, 1, true, 2.0, 1},
         {0.6, ObjectKind::Sphere, 0, false, 1.1, 1},
         {0.9, ObjectKind::Cylinder, 0, false, 1.13, 1},
     };
@@ -150,8 +153,15 @@ static void testObjects() {
         store.setSize(id, row.size);
         store.setPosition(id, {3, 0, 0});
         int crossed = 0;
-        for (int i = 0; i < 40; i++)
-            if (store.translate(id, {-0.1, 0, 0})) crossed++;
+        // Like a gizmo drag: the step is mirrored each time the object crosses, so it keeps going away from
+        // the mouth it came out of (see POVCamera::continueGizmoDrag)
+        Vec3 step{-0.1, 0, 0};
+        for (int i = 0; i < 40; i++) {
+            if (store.translate(id, step)) {
+                crossed++;
+                step = step - store.lastCrossDirection * (2 * dot(step, store.lastCrossDirection));
+            }
+        }
         const SceneObject& o = store.objects[0];
         expect("crossed count", crossed == row.crossed);
         expect("world", o.inOtherWorld == row.world);
